@@ -1433,6 +1433,79 @@ def test_fetch_timings_success_resets_the_failure_count(monkeypatch):
     assert rs._timings_failures == 0
 
 
+def test_fetch_timings_hami_b200_falls_back_to_b200_k8s_on_404(monkeypatch):
+    calls = []
+    missing = urllib.error.HTTPError("u", 404, "not found", {}, None)
+
+    def urlopen(url, timeout):
+        calls.append(url)
+        if "queue=b200-k8s-hami" in url:
+            raise missing
+        return _Response(json.dumps({"files": [{"path": "a.py", "medianMs": 100}]}).encode())
+
+    monkeypatch.setattr(rs, "_timings_failures", 0)
+    monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
+    result = rs.fetch_timings("v1-attention-b200", AgentQueue.B200_K8S_HAMI)
+    assert result == {"files": [{"path": "a.py", "medianMs": 100}]}
+    assert len(calls) == 2
+    assert "queue=b200-k8s-hami" in calls[0]
+    assert "queue=b200-k8s&" in calls[1]
+    assert rs._timings_failures == 0
+
+
+def test_fetch_timings_hami_b200_uses_primary_on_200(monkeypatch):
+    calls = []
+
+    def urlopen(url, timeout):
+        calls.append(url)
+        return _Response(json.dumps({"files": [{"path": "shared.py", "medianMs": 200}]}).encode())
+
+    monkeypatch.setattr(rs, "_timings_failures", 0)
+    monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
+    result = rs.fetch_timings("v1-attention-b200", AgentQueue.B200_K8S_HAMI)
+    assert result == {"files": [{"path": "shared.py", "medianMs": 200}]}
+    assert len(calls) == 1
+    assert "queue=b200-k8s-hami" in calls[0]
+
+
+def test_fetch_timings_hami_b200_returns_none_when_both_404(monkeypatch, capsys):
+    calls = []
+    missing = urllib.error.HTTPError("u", 404, "not found", {}, None)
+
+    def urlopen(url, timeout):
+        calls.append(url)
+        raise missing
+
+    monkeypatch.setattr(rs, "_timings_failures", 0)
+    monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
+    assert rs.fetch_timings("v1-attention-b200", AgentQueue.B200_K8S_HAMI) is None
+    assert len(calls) == 2
+    assert rs._timings_failures == 0
+    assert "404" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.HTTPError("u", 422, "unprocessable", {}, None),
+        urllib.error.HTTPError("u", 500, "internal error", {}, None),
+        TimeoutError("read timed out"),
+    ],
+)
+def test_fetch_timings_hami_b200_does_not_fallback_on_non_404(monkeypatch, error):
+    calls = []
+
+    def urlopen(url, timeout):
+        calls.append(url)
+        raise error
+
+    monkeypatch.setattr(rs, "_timings_failures", 0)
+    monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
+    assert rs.fetch_timings("v1-attention-b200", AgentQueue.B200_K8S_HAMI) is None
+    assert len(calls) == 2  # two primary attempts, never queries fallback queue
+    assert all("queue=b200-k8s-hami" in url for url in calls)
+
+
 def test_generator_shards_a_kubernetes_step_with_its_pod_spec(
     fake_global_config, checkout
 ):

@@ -35,7 +35,7 @@ from utils_lib.docker_utils import (
     get_torch_nightly_image,
 )
 from global_config import get_global_config, _matches_run_all_patterns
-from plugin.k8s_plugin import get_k8s_plugin
+from plugin.k8s_plugin import get_k8s_plugin, uses_b200_hami
 from plugin.docker_plugin import DOCKER_CHECKOUT_MOUNT_PATH, get_docker_plugin
 from constants import AgentQueue, DeviceType
 from recorder_switches import fnrec_enabled, kernrec_amd_enabled, kernrec_enabled
@@ -454,6 +454,8 @@ def get_agent_queue(step: Step):
     elif step.device == DeviceType.B200:
         return AgentQueue.B200
     elif step.device == DeviceType.B200_K8S:
+        if uses_b200_hami(step):
+            return AgentQueue.B200_K8S_HAMI
         return AgentQueue.B200_K8S
     elif step.device == DeviceType.B300:
         return AgentQueue.B300_8
