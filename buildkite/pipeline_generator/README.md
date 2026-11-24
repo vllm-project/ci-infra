@@ -189,7 +189,9 @@ The generator relies on several environment variables, typically provided by Bui
 * `VLLM_CI_FNREC`: Set to "1" to load the Python function recorder (`buildkite/ci_selector/recorders/fnrec`) into every Python process of every step, writing to its own `.fnrec/<job-id>`. Off by default; independent of `VLLM_CI_KERNREC`, same audience.
 * `VLLM_CI_ONLY_STEP_KEYS`: A non-empty JSON array of stable step keys. When
     set, the generator emits those steps and their transitive dependencies,
-    ignoring normal source-file selection. Generated AMD mirror keys such as
+    ignoring normal source-file selection. The AMD image build
+    (`image-build-amd`) brings the AMD base steps with it, whether or not its
+    `depends_on` names them. Generated AMD mirror keys such as
     `amd-multi-modal-processor` are accepted and select only the mirror plus
     its AMD dependencies. Unknown keys fail generation. With
     `AITER_NIGHTLY=1`, so does a key for a step the AITER nightly does not

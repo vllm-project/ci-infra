@@ -28,7 +28,7 @@ def _mirrored(key, device, **mirror):
     return _step(key, "h100", mirror={"amd": {"device": device, **mirror}})
 
 
-def _steps():
+def _steps(image_depends_on=("refresh-rocm-base-amd",)):
     return [
         # vLLM's .buildkite/hardware_tests/amd.yaml
         Step(
@@ -45,7 +45,7 @@ def _steps():
             label="Build ROCm test image",
             group="AMD Build",
             key="image-build-amd",
-            depends_on=["refresh-rocm-base-amd"],
+            depends_on=list(image_depends_on),
             device="amd_cpu",
             no_plugin=True,
             commands=["bash .buildkite/scripts/rocm/build.sh rocm ci"],
@@ -289,7 +289,17 @@ def test_flag_off_runs_the_stock_pipeline(build, monkeypatch, value):
     assert early["image-build-amd"]["env"]["ROCM_CI_REPO"] == "rocm/vllm-ci"
 
 
-def test_rerun_runs_the_named_job_and_its_build_steps(build, monkeypatch):
+# The image build reads what the base step records, edge or no edge.
+with_and_without_the_base_edge = pytest.mark.parametrize(
+    "image_depends_on", [["refresh-rocm-base-amd"], []]
+)
+
+
+@with_and_without_the_base_edge
+def test_rerun_runs_the_named_job_and_its_build_steps(
+    build, monkeypatch, image_depends_on
+):
+    build.steps = _steps(image_depends_on)
     monkeypatch.setenv("NOAUTO", "1")
     build.config["only_step_keys"] = frozenset({"native-on-image-build"})
 
@@ -347,11 +357,12 @@ def test_fails_before_uploading_anything(build, setup, error):
     assert not build.pipeline_file.exists()
 
 
-def test_rerun_of_an_amd_job_pulls_in_the_amd_image_build():
+@with_and_without_the_base_edge
+def test_rerun_of_an_amd_job_pulls_in_the_amd_image_build(image_depends_on):
     # Any rerun, not only the AITER nightly's: the job is uploaded waiting for
     # image-build-amd.
     _, selected = select_steps_and_dependencies(
-        _steps(), frozenset({"native-on-image-build"})
+        _steps(image_depends_on), frozenset({"native-on-image-build"})
     )
     assert selected == {
         "native-on-image-build",
