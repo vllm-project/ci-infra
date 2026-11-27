@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import sys
 from pathlib import Path
 
@@ -129,6 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    gc.disable()  # a run leaves almost no cycles; collecting only rescans it
     parser = build_parser()
     args = parser.parse_args(argv)
     for name, default in _DEFAULTS.items():
