@@ -43,12 +43,14 @@ import shlex
 import statistics
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from constants import AgentQueue
 
@@ -62,6 +64,11 @@ MAX_TIMINGS_FAILURES = 3
 _timings_failures = 0
 # Why the last fetch_timings() returned None, for the plan's summary.
 _timings_error = ""
+# The steps expect_timings() named, read all at once by the first
+# fetch_timings(), this many at a time; each read's result waits for its step.
+TIMINGS_READERS = 8
+_expected_urls: List[str] = []
+_read_ahead: Dict[str, Tuple[Optional[Dict], Optional[str], bool]] = {}
 # One shard's job: its setup (main's setupMs) and its tests. Planned below the
 # 20-minute limit so run-to-run noise rarely pushes a real shard over it.
 MAX_SHARD_SECONDS = 1140
@@ -336,40 +343,22 @@ def discover(command: str, cwd: str, root: str) -> Dict:
     return {"files": files, "selected": selected}
 
 
-def fetch_timings(step_key: str, queue: AgentQueue) -> Optional[Dict]:
-    """Main's per-file medians for the step on `queue`, with per-test medians
-    for the files over one shard's budget; None if the endpoint has none or is
-    down.
-
-    A read that times out or fails gets one longer retry, and so does a 4xx
-    other than 404 (a 422 is the server failing to assemble the step's data,
-    which has passed on a second read). A 404 means main has no passing build
-    for the step: no retry. After MAX_TIMINGS_FAILURES steps in a row fail,
-    the rest of the run skips the endpoint, so an outage costs a few reads
-    instead of two per step; any answer under 500 shows the endpoint is up.
-    Why it returned None is left in _timings_error.
-    """
-    global _timings_failures, _timings_error
-    _timings_error = ""
-    if _timings_failures >= MAX_TIMINGS_FAILURES:
-        _timings_error = f"endpoint skipped after {_timings_failures} failed steps"
-        print(
-            f"runtime-shard: no timings for {step_key} ({_timings_error})",
-            file=sys.stderr,
-        )
-        return None
+def _timings_url(step_key: str, queue: AgentQueue) -> str:
     query = {
         "stepKey": step_key,
         "queue": queue.value,
         "testsOverMs": (MAX_SHARD_SECONDS - MAX_SETUP_SECONDS) * 1000,
     }
-    url = TIMINGS_URL + "?" + urllib.parse.urlencode(query)
+    return TIMINGS_URL + "?" + urllib.parse.urlencode(query)
+
+
+def _read_timings(url: str) -> Tuple[Optional[Dict], Optional[str], bool]:
+    """One step's read, retry included: (its timings and None, or None and
+    why; whether the endpoint answered)."""
     for timeout_seconds in TIMINGS_TIMEOUTS_SECONDS:
         try:
             with urllib.request.urlopen(url, timeout=timeout_seconds) as response:
-                timings = json.load(response)
-            _timings_failures = 0
-            return timings
+                return json.load(response), None, True
         except urllib.error.HTTPError as error:
             last_error = error
             if error.code < 500:
@@ -381,12 +370,73 @@ def fetch_timings(step_key: str, queue: AgentQueue) -> Optional[Dict]:
         except Exception as error:  # timeout, connection refused
             last_error = error
             answered = False
-    if answered:
-        _timings_failures = 0  # the endpoint is up
-    else:
-        _timings_failures += 1
-    _timings_error = str(last_error)
-    print(f"runtime-shard: no timings for {step_key} ({last_error})", file=sys.stderr)
+    return None, str(last_error), answered
+
+
+def expect_timings(steps: Iterable[Tuple[str, AgentQueue]]) -> None:
+    """Name the (step key, queue) whose timings this run will read, so the
+    first fetch_timings() reads them all at once instead of one per step. A
+    step left out reads its own; a read no step asks for is dropped."""
+    global _expected_urls
+    _expected_urls = [_timings_url(key, queue) for key, queue in steps]
+    _read_ahead.clear()
+
+
+def _read_expected() -> None:
+    """Read every expected step's timings, TIMINGS_READERS at a time, for its
+    fetch_timings() to take as its own read. After MAX_TIMINGS_FAILURES reads
+    in a row fail without an answer the rest stay unread, for their steps to
+    read or skip one by one, as without expect_timings()."""
+    global _expected_urls
+    urls, _expected_urls = list(dict.fromkeys(_expected_urls)), []
+    failures = 0
+    lock = threading.Lock()
+
+    def read(url: str) -> None:
+        nonlocal failures
+        if failures >= MAX_TIMINGS_FAILURES:
+            return
+        result = _read_timings(url)
+        with lock:
+            failures = 0 if result[2] else failures + 1
+            _read_ahead[url] = result
+
+    with ThreadPoolExecutor(TIMINGS_READERS) as pool:
+        list(pool.map(read, urls))
+
+
+def fetch_timings(step_key: str, queue: AgentQueue) -> Optional[Dict]:
+    """Main's per-file medians for the step on `queue`, with per-test medians
+    for the files over one shard's budget; None if the endpoint has none or is
+    down.
+
+    A read that times out or fails gets one longer retry, and so does a 4xx
+    other than 404 (a 422 is the server failing to assemble the step's data,
+    which has passed on a second read). A 404 means main has no passing build
+    for the step: no retry. After MAX_TIMINGS_FAILURES steps in a row fail,
+    the rest of the run skips the endpoint, so an outage costs a few reads
+    instead of two per step; any answer under 500 shows the endpoint is up.
+    Why it returned None is left in _timings_error. The first call makes the
+    reads of all steps named by expect_timings(), at once.
+    """
+    global _timings_failures, _timings_error
+    _timings_error = ""
+    if _timings_failures >= MAX_TIMINGS_FAILURES:
+        _timings_error = f"endpoint skipped after {_timings_failures} failed steps"
+        print(
+            f"runtime-shard: no timings for {step_key} ({_timings_error})",
+            file=sys.stderr,
+        )
+        return None
+    if _expected_urls:
+        _read_expected()
+    url = _timings_url(step_key, queue)
+    timings, error, answered = _read_ahead.pop(url, None) or _read_timings(url)
+    _timings_failures = 0 if answered else _timings_failures + 1
+    if error is None:
+        return timings
+    _timings_error = error
+    print(f"runtime-shard: no timings for {step_key} ({error})", file=sys.stderr)
     return None
 
 

@@ -7,9 +7,11 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.error
+import urllib.parse
 
 import pytest
 import yaml
@@ -1283,6 +1285,33 @@ def test_a_mirror_is_planned_when_its_own_step_runs(fake_global_config, checkout
     assert _render_mirror(step).parallelism == 3
 
 
+def test_generator_names_the_steps_it_plans_before_planning(
+    fake_global_config, checkout, monkeypatch
+):
+    fake_global_config["run_all"] = True
+    expected = []
+    monkeypatch.setattr(rs, "expect_timings", expected.append)
+    mirror = {"device": "mi325_1", "dind": False, "automatic_shard": True}
+    steps = [
+        _step(automatic_shard=True, mirror={"amd": mirror}),
+        _step(
+            key="dind", automatic_shard=True, mirror={"amd": {**mirror, "dind": True}}
+        ),
+        _step(key="native", device="mi325_1", dind=False, automatic_shard=True),
+        _step(key="script", automatic_shard=True, commands=["bash run.sh"]),
+        _step(key="unflagged"),
+    ]
+    buildkite_step.convert_group_step_to_buildkite_step({"g": steps})
+    assert [key for key, _ in checkout.calls] == [
+        "model-executor",
+        "amd-model-executor",
+        "dind",
+        "native",
+    ]
+    # Named once before the loop, cleared after it.
+    assert expected == [checkout.calls, []]
+
+
 def test_shadow_and_off_apply_to_mirrors(fake_global_config, checkout, monkeypatch):
     fake_global_config["run_all"] = True
     monkeypatch.setenv("VLLM_CI_RUNTIME_SHARD", "shadow")
@@ -1430,6 +1459,59 @@ def test_fetch_timings_success_resets_the_failure_count(monkeypatch):
     monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
     assert rs.fetch_timings("k", AgentQueue.GPU_1) == {"files": []}
     assert rs._timings_failures == 0
+
+
+def test_fetch_timings_reads_the_expected_steps_at_once(monkeypatch):
+    # Serial reads would never pass the barrier.
+    barrier = threading.Barrier(3, timeout=10)
+    urls = []
+
+    def urlopen(url, timeout):
+        urls.append(url)
+        barrier.wait()
+        [key] = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["stepKey"]
+        if key == "c":
+            raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+        return _Response(json.dumps({"files": [], "key": key}).encode())
+
+    monkeypatch.setattr(rs, "_timings_failures", 0)
+    monkeypatch.setattr(rs, "_expected_urls", [])
+    monkeypatch.setattr(rs, "_read_ahead", {})
+    monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
+    rs.expect_timings([(key, AgentQueue.GPU_1) for key in "abc"])
+    assert rs.fetch_timings("a", AgentQueue.GPU_1) == {"files": [], "key": "a"}
+    assert rs.fetch_timings("b", AgentQueue.GPU_1) == {"files": [], "key": "b"}
+    # A read's failure is the step's, as if it had read then: no second read.
+    assert rs.fetch_timings("c", AgentQueue.GPU_1) is None
+    assert rs._timings_error == "HTTP Error 404: not found"
+    assert len(urls) == 3
+
+
+def test_expected_reads_stop_where_one_by_one_reads_would(monkeypatch, capsys):
+    calls = []
+
+    def urlopen(url, timeout):
+        calls.append(url)
+        raise TimeoutError("read timed out")
+
+    # One reader reads in order, as the steps would.
+    monkeypatch.setattr(rs, "TIMINGS_READERS", 1)
+    monkeypatch.setattr(rs, "_timings_failures", 0)
+    monkeypatch.setattr(rs, "_expected_urls", [])
+    monkeypatch.setattr(rs, "_read_ahead", {})
+    monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
+    rs.expect_timings([(key, AgentQueue.GPU_1) for key in "abcde"])
+    for key in "abcde":
+        assert rs.fetch_timings(key, AgentQueue.GPU_1) is None
+    # As test_fetch_timings_skips_the_endpoint_after_three_failed_steps.
+    assert len(calls) == 6
+    assert capsys.readouterr().err.splitlines() == [
+        "runtime-shard: no timings for a (read timed out)",
+        "runtime-shard: no timings for b (read timed out)",
+        "runtime-shard: no timings for c (read timed out)",
+        "runtime-shard: no timings for d (endpoint skipped after 3 failed steps)",
+        "runtime-shard: no timings for e (endpoint skipped after 3 failed steps)",
+    ]
 
 
 def test_generator_shards_a_kubernetes_step_with_its_pod_spec(
