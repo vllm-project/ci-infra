@@ -269,7 +269,7 @@ def test_bootstrap_trust_rule(pr, repo, aiter, expected, branch):
     assert out.stdout.strip() == expected
 
 
-def test_mi300_dpx_pools_render_unified_queue_with_gpu_size():
+def test_mi300_dpx_pools_temporarily_render_mi300_queues():
     pools = ["mi300_dpx", "mi300_dpx_2", "mi300_dpx_4"]
     rendered = minijinja.render_str(
         TEMPLATE,
@@ -296,8 +296,13 @@ def test_mi300_dpx_pools_render_unified_queue_with_gpu_size():
     by_label = {s["label"]: s for s in steps if "label" in s}
     expected = {"mi300_dpx": "1", "mi300_dpx_2": "2", "mi300_dpx_4": "4"}
     for pool, size in expected.items():
-        agents = by_label[f"DPX {pool}"]["agents"]
-        assert agents == {"queue": "amd_mi300_dpx", "gpu_size": size}, pool
+        step = by_label[f"DPX {pool}"]
+        assert step["agents"] == {"queue": f"amd_mi300_{size}"}, pool
+        container = step["plugins"][0]["kubernetes"]["podSpecPatch"]["containers"][0]
+        assert container["resources"] == {
+            "limits": {"amd.com/gpu": size},
+            "requests": {"amd.com/gpu": size},
+        }, pool
 
 
 @pytest.mark.parametrize(
