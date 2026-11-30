@@ -648,6 +648,30 @@ def test_native_amd_no_gpu_preserves_allocation_contract(device):
         }
 
 
+@pytest.mark.parametrize("device", ["mi300_1", "mi355_dpx"])
+def test_native_amd_pods_can_trace_their_own_processes(device):
+    """vLLM's stack dump of a hung test's child processes needs SYS_PTRACE."""
+    step = Step(
+        label="Native AMD test",
+        group="Direct AMD",
+        device=device,
+        dind=False,
+        commands=["pytest tests/foo.py"],
+    )
+
+    command_step = next(
+        s
+        for s in _render_single_step(step).steps
+        if isinstance(s, buildkite_step.BuildkiteCommandStep)
+    )
+
+    container = command_step.plugins[0]["kubernetes"]["podSpecPatch"]["containers"][0]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"add": ["IPC_LOCK", "SYS_PTRACE"]},
+    }
+
+
 def test_untagged_mirror_defaults_to_dind(
     fake_global_config,
 ):

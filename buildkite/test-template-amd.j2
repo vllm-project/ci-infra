@@ -78,9 +78,12 @@ rocm/vllm-ci:build-$BUILDKITE_BUILD_ID
                     imagePullPolicy: Always
                     securityContext:
                       allowPrivilegeEscalation: false
+                      {# SYS_PTRACE: vLLM's amd_ci_fast_exit.py dumps the stacks of a hung
+                         test's child processes with py-spy. #}
                       capabilities:
                         add:
                           - IPC_LOCK
+                          - SYS_PTRACE
                     {# DPX agents allocate one partition via DRA resourceClaims on the
                        controller. Setting amd.com/gpu here creates a second claim #}
                     {% if "dpx" not in step.agent_pool or "mi300_dpx" in step.agent_pool %}
