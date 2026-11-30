@@ -228,14 +228,18 @@ AMD_DEVICE_CONFIGS = {
     DeviceType.AMD_MI300_2.value: _pool(AgentQueue.AMD_MI300_2, 2, "gfx942", "mi300"),
     DeviceType.AMD_MI300_4.value: _pool(AgentQueue.AMD_MI300_4, 4, "gfx942", "mi300"),
     DeviceType.AMD_MI300_8.value: _pool(AgentQueue.AMD_MI300_8, 8, "gfx942", "mi300"),
-    DeviceType.AMD_MI300_DPX.value: _dpx(
-        AgentQueue.AMD_MI300_DPX, "gfx942", "mi300", gpu_size_tag=True
+    # Temporary: MI300 DPX steps run on the full-GPU MI300 1/2/4 queues (same in
+    # test-template-amd.j2). To revert, restore `_dpx(AgentQueue.AMD_MI300_DPX,
+    # "gfx942", "mi300", gpus=N, gpu_size_tag=True)` here and the amd_mi300_dpx +
+    # gpu_size agents there (#952).
+    DeviceType.AMD_MI300_DPX.value: AmdDeviceConfig(
+        AgentQueue.AMD_MI300_1, 1, "gfx942", "MI300 DPX", "mi300-dpx"
     ),
-    DeviceType.AMD_MI300_DPX_2.value: _dpx(
-        AgentQueue.AMD_MI300_DPX, "gfx942", "mi300", gpus=2, gpu_size_tag=True
+    DeviceType.AMD_MI300_DPX_2.value: AmdDeviceConfig(
+        AgentQueue.AMD_MI300_2, 2, "gfx942", "MI300 DPX", "mi300-dpx"
     ),
-    DeviceType.AMD_MI300_DPX_4.value: _dpx(
-        AgentQueue.AMD_MI300_DPX, "gfx942", "mi300", gpus=4, gpu_size_tag=True
+    DeviceType.AMD_MI300_DPX_4.value: AmdDeviceConfig(
+        AgentQueue.AMD_MI300_4, 4, "gfx942", "MI300 DPX", "mi300-dpx"
     ),
     DeviceType.AMD_MI325_1.value: _pool(AgentQueue.AMD_MI325_1, 1, "gfx942", "mi325"),
     DeviceType.AMD_MI325_2.value: _pool(AgentQueue.AMD_MI325_2, 2, "gfx942", "mi325"),
