@@ -503,7 +503,9 @@ def get_amd_k8s_plugin(
                         "imagePullPolicy": "Always",
                         "securityContext": {
                             "allowPrivilegeEscalation": False,
-                            "capabilities": {"add": ["IPC_LOCK"]},
+                            # SYS_PTRACE: vLLM's amd_ci_fast_exit.py dumps the stacks
+                            # of a hung test's child processes with py-spy.
+                            "capabilities": {"add": ["IPC_LOCK", "SYS_PTRACE"]},
                         },
                         "volumeMounts": [
                             {"name": "devshm", "mountPath": "/dev/shm"},

@@ -159,6 +159,15 @@ def test_build_sh_layout_renders_vllm_build_steps(ci_repo):
     assert [m["name"] for m in pod["containers"][0]["volumeMounts"]] == ["devshm"]
 
 
+def test_native_pods_can_trace_their_own_processes():
+    """vLLM's stack dump of a hung test's child processes needs SYS_PTRACE."""
+    pod = _render()["MoE"]["plugins"][0]["kubernetes"]["podSpecPatch"]
+    assert pod["containers"][0]["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"add": ["IPC_LOCK", "SYS_PTRACE"]},
+    }
+
+
 @pytest.mark.parametrize("build_steps", [[], BUILD_STEPS])
 def test_gpu_job_env_matches_the_checkouts_runner(build_steps):
     """Checkouts without build.sh keep the old run-amd-test.sh, which needs the
