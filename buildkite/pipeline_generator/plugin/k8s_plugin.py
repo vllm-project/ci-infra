@@ -243,22 +243,18 @@ l4_plugin_template = {
     "kubernetes": {
         "metadata": {
             "annotations": {
-                # never let the autoscaler evict a running CI job
+                # Never let the autoscaler evict a running CI job.
                 "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
-                "karpenter.sh/do-not-disrupt": "true",  # future-proof
-            },
+                "karpenter.sh/do-not-disrupt": "true",
+            }
         },
         "podSpec": {
             "priorityClassName": "ci",
-            "serviceAccountName": "buildkite-gpu-jobs",
+            "serviceAccountName": "l4-job",
             "tolerations": [
-                {
-                    "key": "nvidia.com/gpu",
-                    "operator": "Exists",
-                    "effect": "NoSchedule",
-                }
+                {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
             ],
-            "nodeSelector": {"vllm.ci/gpu-pool": "l4x4"},
+            "nodeSelector": {"vllm.ai/ci-pool": "l4-isolated"},
             "containers": [
                 {
                     "image": "",
@@ -275,35 +271,24 @@ l4_plugin_template = {
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/fsx/hf_cache"},
                         {"name": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
-                        {
-                            "name": "BUILDKITE_ANALYTICS_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "buildkite-analytics-token",
-                                    "key": "token",
-                                    "optional": True,
-                                }
-                            },
-                        },
                     ],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
                 }
             ],
             "volumes": [
                 {"name": "devshm", "emptyDir": {"medium": "Memory", "sizeLimit": ""}},
-                {
-                    "name": "hf-cache",
-                    "hostPath": {"path": "/fsx/hf_cache", "type": "DirectoryOrCreate"},
-                },
+                {"name": "hf-cache", "emptyDir": {}},
             ],
+            "automountServiceAccountToken": False,
+            "hostNetwork": False,
+            "dnsPolicy": "ClusterFirst",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
         },
     }
 }
