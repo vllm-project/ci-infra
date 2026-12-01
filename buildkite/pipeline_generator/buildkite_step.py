@@ -277,9 +277,12 @@ def _get_timeout_in_minutes(
 # posts a step-level status per step, its parallel jobs folded. The condition
 # keeps two of its writes: pending when the step is uploaded (state
 # waiting_for_dependencies, even without depends_on), so queued steps show, and
-# the result when it finishes (a soft fail posts success "Soft failed"). It
-# drops the "Started..." write on running, keeping two requests per step for
-# GitHub's hourly limit. A retry that passes turns a red status green.
+# the result when it finishes or is canceled (a soft fail posts success "Soft
+# failed"), so a step that runs or is canceled doesn't stay pending. A step
+# whose dependency failed gets no further write: it stays pending until the
+# dependency is retried and the step runs. It drops the "Started..." write on
+# running, keeping two requests per step for GitHub's hourly limit. A retry
+# that passes turns a red status green.
 STEP_STATUS_PREFIX = "ci/step: "
 
 
@@ -316,7 +319,7 @@ class BuildkiteCommandStep(BaseModel):
                 "github_commit_status": {"context": STEP_STATUS_PREFIX + name},
                 "if": (
                     'step.state == "waiting_for_dependencies"'
-                    ' || step.state == "finished"'
+                    ' || step.state == "finished" || step.state == "canceled"'
                 ),
             }
         ]
