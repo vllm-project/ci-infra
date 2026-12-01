@@ -1,7 +1,8 @@
 import copy
-from step import Step
+
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
+from step import Step
 
 HF_HOME = "/root/.cache/huggingface"
 
@@ -125,12 +126,17 @@ a100_plugin_template = {
     }
 }
 
+# B200 admission requires isolated per-job storage; never remount host caches.
 b200_plugin_template = {
     "kubernetes": {
         "podSpec": {
             "runtimeClassName": "nvidia",
-            "hostNetwork": True,
-            "dnsPolicy": "ClusterFirstWithHostNet",
+            "hostNetwork": False,
+            "automountServiceAccountToken": False,
+            "serviceAccountName": "b200-job",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "nodeSelector": {"vllm.ai/ci-pool": "b200-isolated"},
+            "dnsPolicy": "ClusterFirst",
             "imagePullSecrets": [
                 {"name": "k8s-ecr-login-renew-docker-secret"},
             ],
@@ -139,7 +145,9 @@ b200_plugin_template = {
                     "image": "",
                     "resources": {"limits": {"nvidia.com/gpu": ""}},
                     "securityContext": {
+                        "allowPrivilegeEscalation": False,
                         "capabilities": {
+                            "drop": ["ALL"],
                             "add": ["IPC_LOCK", "SYS_RESOURCE"],
                         },
                     },
@@ -152,15 +160,6 @@ b200_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/raid/hf_cache"},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -169,11 +168,11 @@ b200_plugin_template = {
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
                     "name": "raid",
-                    "hostPath": {"path": "/raid", "type": "DirectoryOrCreate"},
+                    "emptyDir": {},
                 },
                 {
                     "name": "shared",
-                    "hostPath": {"path": "/mnt/shared", "type": "DirectoryOrCreate"},
+                    "emptyDir": {},
                 },
             ],
         }
