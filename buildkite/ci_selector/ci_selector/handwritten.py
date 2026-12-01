@@ -538,6 +538,9 @@ MIRROR_OVERRIDABLE = {
     # Only splits a mirror job into shards. Whether the job runs, and which
     # tests it runs, never read it, so selection needs nothing from it.
     "automatic_shard",
+    # Narrows amd_run_all for the mirror, which the gate leaves to the
+    # generator's rules.
+    "amd_run_all_exclude_patterns",
 }
 
 # The env var the generator reads. Absent means "your rules"; present means

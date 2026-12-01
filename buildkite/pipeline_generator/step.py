@@ -38,7 +38,8 @@ class Step(BaseModel):
     automatic_shard: Optional[bool] = None
     # Added to the pipeline's amd_run_all_exclude_patterns for this step (or
     # its AMD mirror): files that should run it only as its
-    # source_file_dependencies say, e.g. "csrc/".
+    # source_file_dependencies say, e.g. "csrc/". A mirror.amd block can set
+    # its own.
     amd_run_all_exclude_patterns: Optional[List[str]] = None
     # Set by read_steps_from_job_dir: the step's yaml file, and whether the step
     # lists that file itself.

@@ -1063,6 +1063,26 @@ def test_step_amd_run_all_excludes_leave_those_files_to_its_dependencies(
     assert run(scoped, ["csrc/sampler.cu", "requirements/rocm.txt"]), "other patterns"
 
 
+def test_a_mirror_sets_its_own_amd_run_all_excludes(fake_global_config):
+    fake_global_config.update(amd_run_all=True, amd_run_all_patterns=["csrc/"])
+    (mirrored, _) = _mirrored_and_native()
+    amd = {
+        **mirrored.mirror["amd"],
+        "amd_run_all_exclude_patterns": ["csrc/"],
+        "source_file_dependencies": ["csrc/kimi_k3/"],
+    }
+    effective = buildkite_step._get_amd_mirror_effective_step
+    run = buildkite_step._step_should_run
+
+    assert run(effective(mirrored, mirrored.mirror["amd"]), ["csrc/sampler.cu"])
+    assert not run(effective(mirrored, amd), ["csrc/sampler.cu"])
+    assert run(effective(mirrored, amd), ["csrc/kimi_k3/x.cu"]), "one it lists"
+    on_step = mirrored.model_copy(update={"amd_run_all_exclude_patterns": ["csrc/"]})
+    assert not run(effective(on_step, mirrored.mirror["amd"]), ["csrc/sampler.cu"]), (
+        "the step's own carry to its mirror"
+    )
+
+
 def test_cuda_only_run_all_runs_cuda_steps_and_leaves_amd_to_its_own_rules(
     fake_global_config,
 ):

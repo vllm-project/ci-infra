@@ -1859,6 +1859,9 @@ def _get_amd_mirror_effective_step(step: Step, amd: Dict[str, Any]) -> Step:
             "device": amd["device"],
             "dind": amd.get("dind", True),
             "optional": amd.get("optional", step.optional),
+            "amd_run_all_exclude_patterns": amd.get(
+                "amd_run_all_exclude_patterns", step.amd_run_all_exclude_patterns
+            ),
             "source_file_dependencies": source_file_dependencies,
             "source_file_declared": step.source_file_declared
             or step.source_file in mirror_dependencies,
