@@ -1852,16 +1852,23 @@ def _get_amd_mirror_effective_step(step: Step, amd: Dict[str, Any]) -> Step:
             source_file_dependencies.append(dependency)
     if not source_file_dependencies:
         source_file_dependencies = None
+    key = f"amd-{step.key or _generate_step_key(step.label)}"
+    excludes = amd.get(
+        "amd_run_all_exclude_patterns", step.amd_run_all_exclude_patterns
+    )
+    # A mirror block is not validated as the Step's own fields are.
+    if excludes is not None and not isinstance(excludes, list):
+        raise ValueError(
+            f"{key}: amd_run_all_exclude_patterns must be a list, not {excludes!r}"
+        )
 
     return step.model_copy(
         update={
-            "key": f"amd-{step.key or _generate_step_key(step.label)}",
+            "key": key,
             "device": amd["device"],
             "dind": amd.get("dind", True),
             "optional": amd.get("optional", step.optional),
-            "amd_run_all_exclude_patterns": amd.get(
-                "amd_run_all_exclude_patterns", step.amd_run_all_exclude_patterns
-            ),
+            "amd_run_all_exclude_patterns": excludes,
             "source_file_dependencies": source_file_dependencies,
             "source_file_declared": step.source_file_declared
             or step.source_file in mirror_dependencies,

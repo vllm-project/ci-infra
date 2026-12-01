@@ -1081,6 +1081,8 @@ def test_a_mirror_sets_its_own_amd_run_all_excludes(fake_global_config):
     assert not run(effective(on_step, mirrored.mirror["amd"]), ["csrc/sampler.cu"]), (
         "the step's own carry to its mirror"
     )
+    with pytest.raises(ValueError, match="amd_run_all_exclude_patterns must be a list"):
+        effective(mirrored, {**amd, "amd_run_all_exclude_patterns": "csrc/"})
 
 
 def test_cuda_only_run_all_runs_cuda_steps_and_leaves_amd_to_its_own_rules(
