@@ -6,7 +6,7 @@ The B200 pipeline previously requested host networking, host `/raid` and `/mnt/s
 
 - Controller and AWS image-renewal credentials stay in `buildkite`.
 - Jobs run in `buildkite-b200-jobs` as `b200-job`, with no RBAC grants and no service-account token.
-- `admission.yaml` applies to **every Job and Pod** in that namespace. It does not trust job-supplied labels to distinguish privileged workloads.
+- `admission.yaml` applies to **every Job and Pod** in that namespace. It does not trust job-supplied labels to distinguish privileged workloads. Metadata-only updates to already-terminating Pods may finalize cleanup; changes to their Pod spec still require validation.
 - Jobs cannot use host namespaces, host paths, PVC/CSI/projected-token volumes, arbitrary Secrets, extra containers, privileged mode, unconfined seccomp, or capabilities beyond IPC_LOCK/SYS_RESOURCE.
 - Only the pinned Buildkite agent container can reference `buildkite-agent-registration`. Its image, command, environment allowlist, hooks/plugin settings, probes, and mount layout are constrained. The registration credential is still present in that trusted sidecar; this is not a VM boundary or elimination of the credential from the node.
 - Network policy permits cluster DNS and public HTTPS; private networks, link-local metadata, Kubernetes API access, and inbound connections are denied. Tests communicating between separate Pods or using non-HTTPS external services require a reviewed exception.

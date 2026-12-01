@@ -303,6 +303,9 @@ spec:
   - expression: 'variables.p.containers.filter(c,c.name in [''checkout'',''container-0'']).all(c,has(c.env) && c.env.exists(e,e.name==''BUILDKITE_BOOTSTRAP_PHASES''
       && has(e.value) && e.value==(c.name==''checkout'' ? ''checkout'' : ''command'')))'
     message: Checkout and command containers must skip the runtime plugin phase
+  matchConditions:
+  - name: allow-finalization-without-spec-changes
+    expression: request.operation != 'UPDATE' || !has(oldObject.metadata.deletionTimestamp) || object.spec != oldObject.spec
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
