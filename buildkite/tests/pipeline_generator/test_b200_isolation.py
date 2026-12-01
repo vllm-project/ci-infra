@@ -7,6 +7,7 @@ def test_b200_jobs_do_not_inherit_host_state_or_cluster_credentials():
     assert pod["dnsPolicy"] == "ClusterFirst"
     assert pod["automountServiceAccountToken"] is False
     assert pod["serviceAccountName"] == "b200-job"
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "b200-isolated"}
     assert all("emptyDir" in volume for volume in pod["volumes"])
     assert pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
     command = pod["containers"][0]

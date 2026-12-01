@@ -135,7 +135,7 @@ b200_plugin_template = {
             "automountServiceAccountToken": False,
             "serviceAccountName": "b200-job",
             "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
-            "nodeSelector": {"vllm.ai/b200-recovery": "verified-20261201"},
+            "nodeSelector": {"vllm.ai/ci-pool": "b200-isolated"},
             "dnsPolicy": "ClusterFirst",
             "imagePullSecrets": [
                 {"name": "k8s-ecr-login-renew-docker-secret"},
