@@ -49,10 +49,27 @@ nebius_h200_plugin_template = {
 h100_plugin_template = {
     "kubernetes": {
         "podSpec": {
+            "runtimeClassName": "nvidia",
+            "hostNetwork": False,
+            "automountServiceAccountToken": False,
+            "serviceAccountName": "h100-job",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "nodeSelector": {"vllm.ai/ci-pool": "h100-isolated"},
+            "dnsPolicy": "ClusterFirst",
+            "imagePullSecrets": [
+                {"name": "k8s-ecr-login-renew-docker-secret"},
+            ],
             "containers": [
                 {
                     "image": "",
                     "resources": {"limits": {"nvidia.com/gpu": ""}},
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
                     "volumeMounts": [
                         {"name": "devshm", "mountPath": "/dev/shm"},
                         {"name": "hf-cache", "mountPath": HF_HOME},
@@ -61,15 +78,6 @@ h100_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": HF_HOME},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -78,7 +86,7 @@ h100_plugin_template = {
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
                     "name": "hf-cache",
-                    "hostPath": {"path": "/mnt/hf-cache", "type": "DirectoryOrCreate"},
+                    "emptyDir": {},
                 },
             ],
         }
