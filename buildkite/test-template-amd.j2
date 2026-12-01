@@ -1,4 +1,4 @@
-{% set default_working_dir = "/vllm-workspace/tests" %}
+{% set default_working_dir = "/vllm-workspace" %}
 {% set default_amd_timeout_in_minutes = 180 %}
 {% set list_file_diff = list_file_diff | replace("\r", "") | replace("\n", "|") | split("|") %}
 {% set rocm_base_refresh_timeout_in_minutes = 15 if rocm_base_refresh_skip == "1" else 540 %}
