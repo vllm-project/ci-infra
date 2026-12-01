@@ -1,0 +1,374 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "b200-admission-test",
+    "namespace": "buildkite-b200-jobs"
+  },
+  "spec": {
+    "backoffLimit": 0,
+    "template": {
+      "metadata": {},
+      "spec": {
+        "containers": [
+          {
+            "args": [
+              "--",
+              "/workspace/buildkite-agent",
+              "kubernetes-bootstrap"
+            ],
+            "command": [
+              "/workspace/tini-static"
+            ],
+            "env": [
+              {
+                "name": "VLLM_USAGE_SOURCE",
+                "value": "ci-test"
+              },
+              {
+                "name": "NCCL_CUMEM_HOST_ENABLE",
+                "value": "0"
+              },
+              {
+                "name": "HF_HOME",
+                "value": "/raid/hf_cache"
+              },
+              {
+                "name": "BUILDKITE_ANALYTICS_TOKEN",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "buildkite-analytics-token-secret",
+                    "key": "token",
+                    "optional": true
+                  }
+                }
+              },
+              {
+                "name": "BUILDKITE_BOOTSTRAP_PHASES",
+                "value": "command"
+              },
+              {
+                "name": "BUILDKITE_COMMAND",
+                "value": "echo recovery-admission-test"
+              },
+              {
+                "name": "BUILDKITE_CONTAINER_ID",
+                "value": "1"
+              },
+              {
+                "name": "BUILDKITE_SOCKETS_PATH",
+                "value": "/workspace/sockets/container-0"
+              }
+            ],
+            "image": "public.ecr.aws/q9t5s3a7/vllm-ci-postmerge-repo@sha256:0bf0c43e846e779d0733f0772d834ce1f6e58572a5e7cfd693b95ed9d28c3621",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "container-0",
+            "resources": {
+              "limits": {
+                "nvidia.com/gpu": "2"
+              },
+              "requests": {
+                "nvidia.com/gpu": "2"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              }
+            },
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "name": "devshm",
+                "mountPath": "/dev/shm"
+              },
+              {
+                "name": "raid",
+                "mountPath": "/raid"
+              },
+              {
+                "name": "shared",
+                "mountPath": "/mnt/shared"
+              },
+              {
+                "name": "workspace",
+                "mountPath": "/workspace"
+              },
+              {
+                "name": "trusted-hooks",
+                "mountPath": "/etc/buildkite-agent/trusted-hooks",
+                "readOnly": true
+              }
+            ],
+            "workingDir": "/workspace"
+          },
+          {
+            "args": [
+              "start"
+            ],
+            "env": [
+              {
+                "name": "BUILDKITE_KUBERNETES_EXEC",
+                "value": "true"
+              },
+              {
+                "name": "BUILDKITE_CONTAINER_COUNT",
+                "value": "2"
+              },
+              {
+                "name": "BUILDKITE_AGENT_TAGS",
+                "value": "queue=b200-k8s"
+              },
+              {
+                "name": "BUILDKITE_K8S_NODE",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.nodeName"
+                  }
+                }
+              },
+              {
+                "name": "BUILDKITE_K8S_NAMESPACE",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "metadata.namespace"
+                  }
+                }
+              },
+              {
+                "name": "BUILDKITE_K8S_SERVICE_ACCOUNT",
+                "valueFrom": {
+                  "fieldRef": {
+                    "apiVersion": "v1",
+                    "fieldPath": "spec.serviceAccountName"
+                  }
+                }
+              },
+              {
+                "name": "BUILDKITE_BUILD_PATH",
+                "value": "/workspace/build"
+              },
+              {
+                "name": "BUILDKITE_HOOKS_PATH",
+                "value": "/etc/buildkite-agent/trusted-hooks"
+              },
+              {
+                "name": "BUILDKITE_PLUGINS_PATH",
+                "value": "/etc/buildkite-agent/disabled-plugins"
+              },
+              {
+                "name": "BUILDKITE_SOCKETS_PATH",
+                "value": "/workspace/sockets/agent"
+              },
+              {
+                "name": "BUILDKITE_SHELL",
+                "value": "/bin/sh -ec"
+              },
+              {
+                "name": "BUILDKITE_AGENT_TOKEN",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "key": "BUILDKITE_AGENT_TOKEN",
+                    "name": "buildkite-agent-registration"
+                  }
+                }
+              },
+              {
+                "name": "BUILDKITE_AGENT_ACQUIRE_JOB",
+                "value": "00000000-0000-4000-8000-000000000000"
+              },
+              {
+                "name": "BUILDKITE_REDACTED_VARS",
+                "value": "*_PASSWORD,*_SECRET,*_TOKEN,*_PRIVATE_KEY,*_ACCESS_KEY,*_SECRET_KEY,*_CONNECTION_STRING,*_API_KEY"
+              },
+              {
+                "name": "BUILDKITE_CANCEL_GRACE_PERIOD",
+                "value": "60"
+              },
+              {
+                "name": "BUILDKITE_SIGNAL_GRACE_PERIOD_SECONDS",
+                "value": "50"
+              },
+              {
+                "name": "BUILDKITE_NO_LOCAL_HOOKS",
+                "value": "true"
+              },
+              {
+                "name": "BUILDKITE_NO_PLUGINS",
+                "value": "true"
+              },
+              {
+                "name": "BUILDKITE_AGENT_JOB_VERIFICATION_NO_SIGNATURE_BEHAVIOR",
+                "value": "warn"
+              }
+            ],
+            "image": "ghcr.io/buildkite/agent@sha256:8171cbd92f87e0b26e642281da943e0aebf1fd80fe86de25614d0838edcef07b",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "agent",
+            "resources": {},
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/workspace",
+                "name": "workspace"
+              },
+              {
+                "name": "trusted-hooks",
+                "mountPath": "/etc/buildkite-agent/trusted-hooks",
+                "readOnly": true
+              }
+            ],
+            "workingDir": "/workspace",
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "readOnlyRootFilesystem": true
+            }
+          },
+          {
+            "args": [
+              "set -exuf\ntrue\nbuildkite-agent-entrypoint kubernetes-bootstrap"
+            ],
+            "command": [
+              "/bin/sh",
+              "-c"
+            ],
+            "env": [
+              {
+                "name": "BUILDKITE_BOOTSTRAP_PHASES",
+                "value": "checkout"
+              },
+              {
+                "name": "BUILDKITE_CONTAINER_ID",
+                "value": "0"
+              },
+              {
+                "name": "BUILDKITE_SOCKETS_PATH",
+                "value": "/workspace/sockets/checkout"
+              }
+            ],
+            "image": "ghcr.io/buildkite/agent@sha256:8171cbd92f87e0b26e642281da943e0aebf1fd80fe86de25614d0838edcef07b",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "checkout",
+            "resources": {},
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/workspace",
+                "name": "workspace"
+              },
+              {
+                "name": "trusted-hooks",
+                "mountPath": "/etc/buildkite-agent/trusted-hooks",
+                "readOnly": true
+              }
+            ],
+            "workingDir": "/workspace",
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              }
+            }
+          }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": true,
+        "hostNetwork": false,
+        "imagePullSecrets": [
+          {
+            "name": "k8s-ecr-login-renew-docker-secret"
+          }
+        ],
+        "initContainers": [
+          {
+            "args": [
+              "-cefx",
+              "\nmkdir /workspace/build /workspace/plugins /workspace/sockets\nchmod 777 /workspace/build /workspace/plugins /workspace/sockets\ncp /usr/local/bin/buildkite-agent /workspace\n# Copy tini-static from wherever it exists\n# Alpine: /sbin/tini-static, Ubuntu/Debian: /usr/bin/tini-static\nif [ -f /sbin/tini-static ]; then\n    cp /sbin/tini-static /workspace/tini-static\nelif [ -f /usr/bin/tini-static ]; then\n    cp /usr/bin/tini-static /workspace/tini-static\nelse\n    echo \"Error: No tini-static binary found\" >&2\n    exit 1\nfi\n"
+            ],
+            "command": [
+              "/bin/sh"
+            ],
+            "image": "ghcr.io/buildkite/agent@sha256:8171cbd92f87e0b26e642281da943e0aebf1fd80fe86de25614d0838edcef07b",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "copy-agent",
+            "resources": {},
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File",
+            "volumeMounts": [
+              {
+                "mountPath": "/workspace",
+                "name": "workspace"
+              }
+            ],
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              }
+            }
+          }
+        ],
+        "preemptionPolicy": "PreemptLowerPriority",
+        "priority": 0,
+        "restartPolicy": "Never",
+        "runtimeClassName": "nvidia",
+        "schedulerName": "default-scheduler",
+        "securityContext": {
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "serviceAccountName": "b200-job",
+        "terminationGracePeriodSeconds": 60,
+        "volumes": [
+          {
+            "name": "devshm",
+            "emptyDir": {
+              "medium": "Memory"
+            }
+          },
+          {
+            "name": "raid",
+            "emptyDir": {}
+          },
+          {
+            "name": "shared",
+            "emptyDir": {}
+          },
+          {
+            "name": "workspace",
+            "emptyDir": {}
+          },
+          {
+            "name": "trusted-hooks",
+            "configMap": {
+              "name": "b200-trusted-hooks-v1",
+              "defaultMode": 365
+            }
+          }
+        ],
+        "automountServiceAccountToken": false,
+        "nodeSelector": {
+          "vllm.ai/b200-recovery": "verified-20261201"
+        }
+      }
+    }
+  }
+}

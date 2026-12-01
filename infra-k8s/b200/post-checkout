@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+# Runs in the pinned checkout container before any repository post-checkout hook.
+cd -- "${BUILDKITE_BUILD_CHECKOUT_PATH:?}"
+case "$(pwd -P)" in
+  /workspace/build/*) ;;
+  *) echo "Refusing hook cleanup outside the isolated checkout" >&2; exit 1 ;;
+esac
+if [ -L .buildkite ]; then
+  echo "Refusing symlinked .buildkite directory" >&2
+  exit 1
+fi
+# This removes only hooks in the disposable checkout, never the source repository.
+# Repository hooks are disabled; the existing vLLM hook only serves Arm Docker jobs.
+rm -rf -- .buildkite/hooks
