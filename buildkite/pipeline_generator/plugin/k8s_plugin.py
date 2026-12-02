@@ -2,6 +2,7 @@ import copy
 
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
+from plugin.hf_token import get_hf_readonly_token_env
 from step import Step
 
 HF_HOME = "/root/.cache/huggingface"
@@ -78,6 +79,7 @@ h100_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": HF_HOME},
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -271,6 +273,7 @@ l4_plugin_template = {
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/fsx/hf_cache"},
                         {"name": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
+                        get_hf_readonly_token_env(),
                     ],
                     "securityContext": {
                         "allowPrivilegeEscalation": False,
