@@ -170,7 +170,6 @@ b200_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/raid/hf_cache"},
-                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
