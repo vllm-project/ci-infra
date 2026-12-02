@@ -1856,7 +1856,7 @@ def _get_amd_mirror_effective_step(step: Step, amd: Dict[str, Any]) -> Step:
     excludes = amd.get(
         "amd_run_all_exclude_patterns", step.amd_run_all_exclude_patterns
     )
-    # A mirror block is not validated as the Step's own fields are.
+    # mirror.amd is a plain dict, so not validated.
     if excludes is not None and not isinstance(excludes, list):
         raise ValueError(
             f"{key}: amd_run_all_exclude_patterns must be a list, not {excludes!r}"

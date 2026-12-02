@@ -68,9 +68,8 @@ amd_run_all_patterns:
   - "docker/Dockerfile.rocm_base"
 
 # Optional. List of regex patterns to exclude from amd_run_all_patterns checks.
-# run_all_exclude_patterns does not apply here. A step, or its mirror.amd
-# block, can add its own in an amd_run_all_exclude_patterns of its own: those
-# files then run the AMD step only through its source_file_dependencies.
+# run_all_exclude_patterns does not apply here. A step or its mirror.amd block
+# can add its own with amd_run_all_exclude_patterns.
 amd_run_all_exclude_patterns:
   - "csrc/cpu/"
 
