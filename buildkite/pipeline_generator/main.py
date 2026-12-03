@@ -4,98 +4,55 @@ import click
 from pipeline_generator import PipelineGenerator
 
 
-NOTIFY_TEST_PIPELINE = """# Throwaway test 3: which step.state each status write happens in, and
-# whether `step.state != "running" && step.state != "failing"` gives one pending
-# write while queued plus one final write (soft-fail, failure, retried shard).
+NOTIFY_TEST_PIPELINE = """# Throwaway test 4: steps whose dependency fails. Do they post a final
+# status with the shipped condition, or stay pending? After a manual retry of
+# the dependency passes, do they run and post?
 steps:
-  - group: "notify test 3"
-    key: notify-test3-group
+  - group: "notify test 4"
+    key: notify-test4-group
     steps:
-      # W: stands in for the image build that real steps wait on.
-      - label: "W wait 60s"
-        key: notify-test3-w
+      # F: stands in for the image build. Fails on the first run, passes on a manual retry.
+      - label: "F4 dependency, fails first run"
+        key: notify-test4-f
         agents: {queue: small_cpu_queue_premerge}
-        command: "sleep 60"
-      # X: 2 shards behind W. One status name per step.state shows which states post.
-      - label: "X state probe, waits on W %n"
-        key: notify-test3-x
-        depends_on: notify-test3-w
+        command: 'sleep 45; [ "$${BUILDKITE_RETRY_COUNT:-0}" -ge 1 ]'
+        notify:
+          - github_commit_status: {context: "ci/step: F4 dependency"}
+            if: 'step.state == "waiting_for_dependencies" || step.state == "finished" || step.state == "canceled"'
+      # D: 2 shards behind F. One status name per step.state, plus any other state.
+      - label: "D4 state probe, waits on F %n"
+        key: notify-test4-d
+        depends_on: notify-test4-f
         parallelism: 2
         agents: {queue: small_cpu_queue_premerge}
-        command: "sleep 20"
+        command: "sleep 10"
         notify:
-          - github_commit_status: {context: "ci/step: X state=waiting_for_dependencies"}
+          - github_commit_status: {context: "ci/step: D4 state=waiting_for_dependencies"}
             if: step.state == "waiting_for_dependencies"
-          - github_commit_status: {context: "ci/step: X state=ready"}
+          - github_commit_status: {context: "ci/step: D4 state=ready"}
             if: step.state == "ready"
-          - github_commit_status: {context: "ci/step: X state=running"}
+          - github_commit_status: {context: "ci/step: D4 state=running"}
             if: step.state == "running"
-          - github_commit_status: {context: "ci/step: X state=failing"}
+          - github_commit_status: {context: "ci/step: D4 state=failing"}
             if: step.state == "failing"
-          - github_commit_status: {context: "ci/step: X state=finished"}
+          - github_commit_status: {context: "ci/step: D4 state=finished"}
             if: step.state == "finished"
-      # Y: same, with no dependency.
-      - label: "Y state probe, no dependency"
-        key: notify-test3-y
+          - github_commit_status: {context: "ci/step: D4 state=canceled"}
+            if: step.state == "canceled"
+          - github_commit_status: {context: "ci/step: D4 state=ignored"}
+            if: step.state == "ignored"
+          - github_commit_status: {context: "ci/step: D4 state=other"}
+            if: 'step.state != "waiting_for_dependencies" && step.state != "ready" && step.state != "running" && step.state != "failing" && step.state != "finished" && step.state != "canceled" && step.state != "ignored"'
+      # E: the shipped condition, behind F.
+      - label: "E4 shipped condition, waits on F %n"
+        key: notify-test4-e
+        depends_on: notify-test4-f
+        parallelism: 2
         agents: {queue: small_cpu_queue_premerge}
-        command: "sleep 20"
+        command: "sleep 10"
         notify:
-          - github_commit_status: {context: "ci/step: Y state=waiting_for_dependencies"}
-            if: step.state == "waiting_for_dependencies"
-          - github_commit_status: {context: "ci/step: Y state=ready"}
-            if: step.state == "ready"
-          - github_commit_status: {context: "ci/step: Y state=running"}
-            if: step.state == "running"
-          - github_commit_status: {context: "ci/step: Y state=failing"}
-            if: step.state == "failing"
-          - github_commit_status: {context: "ci/step: Y state=finished"}
-            if: step.state == "finished"
-      # C1-C5: the candidate filter. Expect pending once, then the final state.
-      - label: "C1 3 shards pass %n"
-        key: notify-test3-c1
-        depends_on: notify-test3-w
-        parallelism: 3
-        agents: {queue: small_cpu_queue_premerge}
-        command: "sleep 20"
-        notify:
-          - github_commit_status: {context: "ci/step: C1 3 shards pass"}
-            if: 'step.state != "running" && step.state != "failing"'
-      - label: "C2 failure"
-        key: notify-test3-c2
-        depends_on: notify-test3-w
-        agents: {queue: small_cpu_queue_premerge}
-        command: "exit 1"
-        notify:
-          - github_commit_status: {context: "ci/step: C2 failure"}
-            if: 'step.state != "running" && step.state != "failing"'
-      - label: "C3 soft fail"
-        key: notify-test3-c3
-        depends_on: notify-test3-w
-        soft_fail: true
-        agents: {queue: small_cpu_queue_premerge}
-        command: "exit 1"
-        notify:
-          - github_commit_status: {context: "ci/step: C3 soft fail"}
-            if: 'step.state != "running" && step.state != "failing"'
-      - label: "C4 shard retried then passes %n"
-        key: notify-test3-c4
-        depends_on: notify-test3-w
-        parallelism: 3
-        agents: {queue: small_cpu_queue_premerge}
-        command: '[ "$$BUILDKITE_PARALLEL_JOB" != "1" ] || [ "$${BUILDKITE_RETRY_COUNT:-0}" -ge 1 ]'
-        retry: {automatic: [{exit_status: 1, limit: 1}]}
-        notify:
-          - github_commit_status: {context: "ci/step: C4 shard retried then passes"}
-            if: 'step.state != "running" && step.state != "failing"'
-      - label: "C5 early shard failure %n"
-        key: notify-test3-c5
-        depends_on: notify-test3-w
-        parallelism: 3
-        agents: {queue: small_cpu_queue_premerge}
-        command: 'if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then exit 1; fi; sleep 60'
-        notify:
-          - github_commit_status: {context: "ci/step: C5 early shard failure"}
-            if: 'step.state != "running" && step.state != "failing"'
+          - github_commit_status: {context: "ci/step: E4 shipped condition"}
+            if: 'step.state == "waiting_for_dependencies" || step.state == "finished" || step.state == "canceled"'
 """
 
 
