@@ -8,7 +8,7 @@ package attribution, including AITER, comes from the separate function recorder.
 ## Dependencies and setup
 
 Use the ROCm CI image's ROCProfiler SDK headers and runtime: **1.3.2** (ROCm 7.2),
-**1.3.5** (ROCm 10.0) or **1.4.1** (ROCm 10.1).
+**1.3.5** (ROCm 10.0), **1.4.1** (ROCm 10.1) or **1.4.2** (ROCm 10.2).
 `docker/Dockerfile.rocm_base` in vLLM builds that dependency from its pinned
 revision. The recorder rejects other SDK versions until they have been validated.
 A C++17 compiler is needed to build the small injection library in the image.
