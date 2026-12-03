@@ -10,6 +10,8 @@ import yaml
 
 from amd import (
     AMD_ALWAYS_RUN_STEP_KEYS,
+    AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES,
+    AMD_ROCM_STACK_FILES,
     is_amd_gpu_device,
     normalize_amd_depends_on,
     rocm_build_layout,
@@ -23,6 +25,7 @@ from buildkite_step import (
     BuildkiteGroupStep,
     _generate_step_key,
     _get_amd_mirror_effective_step,
+    _source_file_dependencies_match,
     _step_should_run,
     add_precommit_dependency,
     convert_group_step_to_buildkite_step,
@@ -207,8 +210,10 @@ class PipelineGenerator:
                 raise
             # The selector's keys, never the build's own: back to today's rules.
             record["applied"] = False
+            record["amd_applied"] = False
             record["fallback"] = f"generator rejected the selector's keys: {error}"
             global_config["selector_step_keys"] = None
+            global_config["selector_amd_applied"] = False
             scheduled = None
             steps, selected_step_keys = select_steps_and_dependencies(
                 steps, global_config["only_step_keys"], platform=platform
@@ -216,11 +221,14 @@ class PipelineGenerator:
         global_config["only_step_keys"] = selected_step_keys
         if record is not None:
             if scheduled is not None:
-                # The selector's choice plus the AMD steps today's rules run.
-                amd = selector_gate.amd_keys(steps)
-                record["scheduled_keys"] = sorted(
-                    set(scheduled) | (set(record["legacy_keys"]) & amd)
-                )
+                if record.get("amd_applied"):
+                    record["scheduled_keys"] = sorted(scheduled)
+                else:
+                    # The selector's choice plus the AMD steps today's rules run.
+                    amd = selector_gate.amd_keys(steps)
+                    record["scheduled_keys"] = sorted(
+                        set(scheduled) | (set(record["legacy_keys"]) & amd)
+                    )
             else:
                 record["scheduled_keys"] = record["legacy_keys"]
             selector_gate.write_and_upload(
@@ -552,6 +560,27 @@ def _legacy_keys(steps: List[Step], diff: List[str]) -> List[str]:
 RUN_ALL_DECLINE = "selector declined: run-all:"
 
 
+def _amd_fail_open_reason(global_config: dict) -> Optional[str]:
+    """Why AMD steps keep today's fail-open rules even when
+    VLLM_CI_SELECTOR_AMD=on, while CUDA steps stay selected."""
+    if global_config.get("platform") == Platform.CUDA:
+        return "CUDA-only build"
+    diff = global_config.get("list_file_diff") or []
+    if any(path in diff for path in AMD_ROCM_STACK_FILES):
+        return "ROCm stack file changed (runs every AMD step, optional included)"
+    if _source_file_dependencies_match(
+        AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES, diff
+    ) or any(
+        path.startswith(dep)
+        for dep in AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES
+        for path in diff
+    ):
+        return "AMD native runtime script changed (runs every native AMD GPU step)"
+    if global_config.get("amd_run_all"):
+        return "amd_run_all_patterns matched (runs every non-optional AMD step)"
+    return None
+
+
 def _selector_decision(steps: List[Step]) -> Optional[dict]:
     """Ask the test selector for this build's steps (selector_gate.py).
 
@@ -559,14 +588,17 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
     through `selector_step_keys`, which `generate` expands with each step's
     prerequisites. Unlike `only_step_keys` it removes no step from the
     pipeline: the ones it leaves out are deferred into "Run more jobs".
-    AMD steps, native and mirrored, are not the selector's: they keep the
-    source_file_dependencies rules.
+    AMD steps, native and mirrored, follow `VLLM_CI_SELECTOR_AMD`: in the
+    default "shadow" mode (or "off", or when an AMD fail-open guardrail fires)
+    they keep the source_file_dependencies rules; in "on" mode the selector
+    chooses them too.
     Returns the decision record, or None when the gate is off. Never raises:
     a broken gate leaves today's rules in place.
     """
     gate = selector_gate.mode()
     if not gate:
         return None
+    amd_gate = selector_gate.amd_mode()
     global_config = get_global_config()
     try:
         for step in steps:
@@ -577,18 +609,40 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
         record = selector_gate.decide(global_config, legacy)
         keys = record["selector_keys"]
         declined = record.get("fallback") or ""
+        platform = global_config.get("platform")
+        amd = selector_gate.amd_keys(steps)
+        amd_fail_open = (
+            _amd_fail_open_reason(global_config) if amd_gate == "on" else None
+        )
+        apply_amd = gate == "on" and amd_gate == "on" and amd_fail_open is None
+        if amd_fail_open is not None:
+            record["amd_fallback"] = amd_fail_open
         if not keys and declined.startswith(RUN_ALL_DECLINE) and gate == "on":
             # The selector's own fail-open: it cannot narrow this diff, so
             # every step runs, as a run_all_patterns match would. Falling back
             # to today's rules instead ran only what the hand-written lists
             # name: vllm/ci #96609 ran 145 of ~360 steps on an unclaimed file.
-            # Optional steps stay optional and AMD keeps today's rules, as on
-            # any run-all PR build.
-            keys = sorted(
-                selector_gate.known_keys(steps)
-                - selector_gate.amd_keys(steps)
-                - selector_gate.optional_keys(steps)
-            )
+            # Optional steps stay optional; AMD joins when VLLM_CI_SELECTOR_AMD
+            # is on (unless an AMD fail-open guardrail kept AMD on today's
+            # rules, e.g. ROCm stack files which also run optional AMD steps).
+            non_optional = selector_gate.known_keys(
+                steps
+            ) - selector_gate.optional_keys(steps)
+            if apply_amd:
+                keys = sorted(
+                    non_optional & amd if platform == Platform.AMD else non_optional
+                )
+                record["selector_amd_keys"] = sorted(set(keys) & amd)
+                record["selector_amd_left_to_todays_rules"] = []
+                record["amd_applied"] = True
+                global_config["selector_amd_applied"] = True
+            elif platform == Platform.AMD:
+                record["fallback"] = amd_fail_open or declined
+                global_config["selector_amd_applied"] = False
+                return record
+            else:
+                keys = sorted(non_optional - amd)
+                global_config["selector_amd_applied"] = False
             record["selector_run_all"] = declined[len(RUN_ALL_DECLINE) :].strip()
             record["selector_keys"] = keys
             record["fallback"] = None
@@ -608,23 +662,34 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
             optional = selector_gate.optional_keys(steps) - changed
             record["selector_optional_dropped"] = sorted(set(keys) & optional)
             keys = sorted((set(keys) | changed) - optional)
-            # AMD steps keep today's rules; the selector decides the rest.
-            amd = selector_gate.amd_keys(steps)
-            record["selector_amd_left_to_todays_rules"] = sorted(set(keys) & amd)
-            keys = sorted(set(keys) - amd)
-            record["selector_keys"] = keys
+            amd_selected = sorted(set(keys) & amd)
+            record["selector_amd_keys"] = amd_selected
             unknown = sorted(set(keys) - selector_gate.known_keys(steps))
+            if apply_amd:
+                record["selector_amd_left_to_todays_rules"] = []
+                if platform == Platform.AMD:
+                    keys = amd_selected
+            else:
+                # AMD steps keep today's rules; the selector decides the rest.
+                record["selector_amd_left_to_todays_rules"] = amd_selected
+                keys = sorted(set(keys) - amd)
+            record["selector_keys"] = keys
             if unknown:
                 record["fallback"] = "selector named unknown step key(s): " + ", ".join(
                     unknown[:20]
                 )
+            elif platform == Platform.AMD and not apply_amd:
+                record["fallback"] = amd_fail_open or "AMD selection is not on"
             elif gate == "on":
                 global_config["selector_step_keys"] = frozenset(keys)
+                global_config["selector_amd_applied"] = apply_amd
                 record["applied"] = True
+                record["amd_applied"] = apply_amd
         return record
     except Exception as error:  # noqa: BLE001 - the gate never breaks a build
         print(f"ci-selector gate failed, keeping today's rules: {error}")
         global_config["selector_step_keys"] = None
+        global_config["selector_amd_applied"] = False
         record = selector_gate.base_record(global_config, gate)
         record["fallback"] = f"gate error: {type(error).__name__}: {error}"[:2000]
         return record

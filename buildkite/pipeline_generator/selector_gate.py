@@ -1,29 +1,42 @@
 """Let the test selector (buildkite/ci_selector) choose a PR build's steps.
 
-On by default. `VLLM_CI_SELECTOR` overrides it for one build:
+On by default for non-AMD steps. Two env vars override it for one build:
 
-  on      (the default) the selector's step keys replace the
-          source_file_dependencies rules, for every step but AMD ones
-          (native and `amd-` mirrors), which keep those rules
-  shadow  the selector runs and its decision is recorded; nothing changes
-  off     the selector does not run; today's rules, and no record
+  VLLM_CI_SELECTOR      "on" (default), "shadow", or "off"
+    on      the selector's step keys replace the source_file_dependencies
+            rules (for AMD steps, governed by VLLM_CI_SELECTOR_AMD below)
+    shadow  the selector runs and its decision is recorded; nothing changes
+            (also caps VLLM_CI_SELECTOR_AMD to shadow)
+    off     the selector does not run; today's rules, and no record
+
+  VLLM_CI_SELECTOR_AMD  "shadow" (default), "on", or "off"
+    shadow  (the default) the selector loads the ROCm kernel record alongside
+            CUDA and records its AMD picks in ci_selector_decision.json, while
+            AMD steps (native and `amd-` mirrors) keep today's rules
+    on      the selector also chooses AMD steps (native and `amd-` mirrors),
+            deferring unselected ones into "Run more jobs". AMD fail-open
+            guardrails (amd_run_all_patterns, ROCm stack files, AMD native
+            runtime scripts) still run all AMD steps when matched
+    off     AMD steps keep today's rules
 
 PR, branch and main builds are selected; a main build diffs against its
 parent commit, as today's rules do there. Release-branch, nightly, AITER
-nightly, run-all (the scheduled full CI runs), docs-only and AMD-only
-(`VLLM_CI_PLATFORM=amd`) builds, and builds that already name their steps
-(`VLLM_CI_ONLY_STEP_KEYS`),
+nightly, run-all (the scheduled full CI runs), docs-only, AMD-only
+(`VLLM_CI_PLATFORM=amd`, unless `VLLM_CI_SELECTOR_AMD=on`) builds, and builds
+that already name their steps (`VLLM_CI_ONLY_STEP_KEYS`),
 keep today's rules. Any failure keeps them too: the selector cannot be fetched or run, it
 times out, it declines to name steps for another reason, or it names a step
 this generator does not know. When it declines because it cannot narrow the
 diff at all (its own fail-open, "run-all: ..."), every non-optional step
-runs instead, as a run_all_patterns match would; AMD keeps today's rules.
+runs instead, as a run_all_patterns match would (AMD keeps today's rules
+unless `VLLM_CI_SELECTOR_AMD=on`).
 The selector never makes a build fail.
 
 Every armed build writes one JSON record, `ci_selector_decision.json`, and
 uploads it as a build artifact, so the rollout can be evaluated afterwards from
 the Buildkite API alone: what the selector chose, what today's rules would
-have run, what was scheduled, and which recording it decided from.
+have run, what was scheduled, and which recordings (fnrec, CUDA kernrec, and
+ROCm kernrec) it decided from.
 
 Python 3.9: the generator runs on the small CPU queue's python3. The selector
 needs 3.12 or later and its own dependencies, so it runs through uv from a
@@ -43,15 +56,23 @@ import zlib
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional
 
 SELECTOR_ENV_VAR = "VLLM_CI_SELECTOR"
+SELECTOR_AMD_ENV_VAR = "VLLM_CI_SELECTOR_AMD"
 DECISION_FILE = "ci_selector_decision.json"
 RECORD_VERSION = 1
 CI_INFRA_REPO = "https://github.com/vllm-project/ci-infra.git"
 RECORD_URL = (
     "https://vllm-ci-selector.s3.us-west-2.amazonaws.com/ci/{recorder}/latest.json"
 )
+ROCM_KERNEL_POINTER = "latest.rocm.json"
 # Tells ci-select which function table to download instead of following
 # latest.json itself (ci_selector/scripts/fetch_functions.py reads it).
 FNREC_COMMIT_ENV = "CI_SELECTOR_FUNCTION_RECORD_COMMIT"
+# Kernel table/symbol-map env vars read by ci_selector/coverage/source.py's
+# default loader so CUDA and ROCm pairs both load into one ci-select run.
+KERNEL_TABLE_ENV = "CI_SELECTOR_KERNEL_TABLE"
+KERNEL_MAP_ENV = "CI_SELECTOR_KERNEL_SYMBOL_MAP"
+ROCM_KERNEL_TABLE_ENV = "CI_SELECTOR_ROCM_KERNEL_TABLE"
+ROCM_KERNEL_MAP_ENV = "CI_SELECTOR_ROCM_KERNEL_SYMBOL_MAP"
 TABLE_URL = "https://vllm-ci-selector.s3.us-west-2.amazonaws.com/ci/fnrec/{commit}/table.json.gz"
 # ci-select reads a function record only under the Python minor that recorded
 # it: names differ across minors (3.14 builds annotations in `__annotate__`
@@ -77,6 +98,25 @@ def mode() -> str:
     return value if value in ("on", "shadow") else "on"
 
 
+def amd_mode() -> str:
+    """ "shadow" (the default), "on", or "" for off.
+
+    Follows the outer gate: `VLLM_CI_SELECTOR=off` turns AMD off too, and
+    `VLLM_CI_SELECTOR=shadow` caps AMD to shadow so the global shadow switch
+    always guarantees nothing is applied. An unknown value reads as "shadow",
+    so a typo cannot quietly apply or silence AMD selection.
+    """
+    outer = mode()
+    if not outer:
+        return ""
+    value = (os.getenv(SELECTOR_AMD_ENV_VAR) or "shadow").strip().lower()
+    if value == "off":
+        return ""
+    if value == "on":
+        return "on" if outer == "on" else "shadow"
+    return "shadow"
+
+
 def skip_reason(
     global_config: Dict[str, Any], base: Optional[str] = None
 ) -> Optional[str]:
@@ -99,7 +139,10 @@ def skip_reason(
     if global_config.get("only_step_keys") is not None:
         return "steps named explicitly by VLLM_CI_ONLY_STEP_KEYS"
     if global_config.get("platform") == "amd":
-        return "AMD-only build (the selector does not pick AMD steps)"
+        if amd_mode() != "on":
+            return "AMD-only build (VLLM_CI_SELECTOR_AMD is not on)"
+        if global_config.get("amd_run_all"):
+            return "AMD-only build (amd_run_all_patterns matched)"
     if not (base or diff_base(global_config)) or not global_config.get("commit"):
         return "no base or commit to diff"
     return None
@@ -131,6 +174,7 @@ def base_record(global_config: Dict[str, Any], gate_mode: str) -> Dict[str, Any]
     return {
         "version": RECORD_VERSION,
         "mode": gate_mode,
+        "amd_mode": amd_mode(),
         "build_number": os.getenv("BUILDKITE_BUILD_NUMBER"),
         "build_url": os.getenv("BUILDKITE_BUILD_URL"),
         "pipeline": global_config.get("name"),
@@ -142,9 +186,12 @@ def base_record(global_config: Dict[str, Any], gate_mode: str) -> Dict[str, Any]
         "changed_files": list(global_config.get("list_file_diff") or []),
         "skipped": None,
         "applied": False,
+        "amd_applied": False,
         "fallback": None,
+        "amd_fallback": None,
         "selector": None,
         "selector_keys": None,
+        "selector_amd_keys": None,
         "explain": None,
         "legacy_keys": None,
         "scheduled_keys": None,
@@ -227,6 +274,18 @@ def annotate(record: Dict[str, Any]) -> None:
             f":dart: ci-selector chose {len(record['selector_keys'])} test steps "
             f"({n} scheduled with their prerequisites); today's rules: {m}."
         )
+        if record.get("amd_applied"):
+            amd_count = len(record.get("selector_amd_keys") or [])
+            text += f" Includes {amd_count} AMD steps."
+        elif record.get("amd_fallback"):
+            text += f" AMD kept today's rules ({record['amd_fallback']})."
+        elif (
+            record.get("amd_mode") == "shadow"
+            and record.get("selector_amd_keys") is not None
+        ):
+            text += (
+                f" AMD (shadow): would choose {len(record['selector_amd_keys'])} steps."
+            )
     elif record["mode"] == "shadow" and record["selector_keys"]:
         text = (
             f":dart: ci-selector (shadow) would choose "
@@ -287,14 +346,16 @@ def _uv(workdir: str) -> str:
     return os.path.join(install_dir, "uv")
 
 
-def _latest(recorder: str) -> Dict[str, Any]:
-    """The recorder's `latest.json`: which recording to use, and the metadata
-    the decision records for it. Raises if it cannot be read."""
-    with urllib.request.urlopen(RECORD_URL.format(recorder=recorder), timeout=30) as r:
-        pointer = json.loads(r.read())
-    if not isinstance(pointer, dict) or not pointer.get("commit"):
-        raise ValueError(f"{recorder} latest.json names no commit: {pointer!r}")
-    return pointer
+def _latest(recorder: str, pointer: str = "latest.json") -> Dict[str, Any]:
+    """The recorder's pointer JSON (e.g. `latest.json`, `latest.rocm.json`):
+    which recording to use, and the metadata the decision records for it.
+    Raises if it cannot be read."""
+    url = RECORD_URL.format(recorder=recorder).rsplit("/", 1)[0] + f"/{pointer}"
+    with urllib.request.urlopen(url, timeout=30) as r:
+        pointer_doc = json.loads(r.read())
+    if not isinstance(pointer_doc, dict) or not pointer_doc.get("commit"):
+        raise ValueError(f"{recorder} {pointer} names no commit: {pointer_doc!r}")
+    return pointer_doc
 
 
 def record_python(commit: str) -> str:
@@ -337,7 +398,17 @@ def run_ci_select(repo: str, base: str, head: str, pipeline: str) -> Dict[str, A
     """
     deadline = time.time() + SELECTOR_TIMEOUT_SECONDS
     left = lambda: max(30.0, deadline - time.time())  # noqa: E731
-    records = {"fnrec": _latest("fnrec"), "kernrec": _latest("kernrec")}
+    records: Dict[str, Any] = {
+        "fnrec": _latest("fnrec"),
+        "kernrec": _latest("kernrec"),
+    }
+    # The ROCm kernel pointer is optional: without it AMD steps get no kernel
+    # narrowing (code map + fnrec still decide) and CUDA decides alone.
+    try:
+        records["kernrec_rocm"] = _latest("kernrec", ROCM_KERNEL_POINTER)
+    except (OSError, ValueError) as error:
+        print(f"ci-selector: no ROCm kernel pointer ({error}); CUDA decides alone")
+        records["kernrec_rocm"] = None
     workdir = tempfile.mkdtemp(prefix="ci-selector-")
     branch = os.getenv("VLLM_CI_BRANCH") or "main"
     checkout = os.path.join(workdir, "ci-infra")
@@ -373,9 +444,37 @@ def run_ci_select(repo: str, base: str, head: str, pipeline: str) -> Dict[str, A
         ],
         timeout=left(),
     )
-    # No function table is passed: ci-select downloads the pinned one itself
-    # and parses it once (about 1 GB of JSON), instead of a separate fetch
-    # step that parsed it a first time only to check it.
+    if records["kernrec_rocm"]:
+        try:
+            _run(
+                run
+                + [
+                    "ci-fetch-kernel-record",
+                    "--backend",
+                    "rocm",
+                    "--commit",
+                    records["kernrec_rocm"]["commit"],
+                    "--out",
+                    data,
+                ],
+                timeout=left(),
+            )
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f"ci-selector: no ROCm kernel record ({error}); CUDA decides alone")
+            # Keep `records` honest: only name what was actually loaded.
+            records["kernrec_rocm"] = None
+    # Pass both kernel pairs through the selector's default loader env vars:
+    # --kernel-table / --kernel-symbol-map load a single pair and would leave
+    # ROCm out. No function table is passed: ci-select downloads the pinned one
+    # itself and parses it once (about 1 GB of JSON).
+    env = {
+        **os.environ,
+        FNREC_COMMIT_ENV: records["fnrec"]["commit"],
+        KERNEL_TABLE_ENV: os.path.join(data, "kernel_table.json.gz"),
+        KERNEL_MAP_ENV: os.path.join(data, "kernel_symbol_map.json.gz"),
+        ROCM_KERNEL_TABLE_ENV: os.path.join(data, "kernel_table.rocm.json.gz"),
+        ROCM_KERNEL_MAP_ENV: os.path.join(data, "kernel_symbol_map.rocm.json.gz"),
+    }
     out = subprocess.run(
         run
         + [
@@ -387,14 +486,10 @@ def run_ci_select(repo: str, base: str, head: str, pipeline: str) -> Dict[str, A
             "--emit-keys",
             "--pipeline",
             pipeline,
-            "--kernel-table",
-            os.path.join(data, "kernel_table.json.gz"),
-            "--kernel-symbol-map",
-            os.path.join(data, "kernel_symbol_map.json.gz"),
             "--explain",
             explain_path,
         ],
-        env={**os.environ, FNREC_COMMIT_ENV: records["fnrec"]["commit"]},
+        env=env,
         capture_output=True,
         text=True,
         timeout=left(),
@@ -438,8 +533,8 @@ def known_keys(steps: Iterable[Any]) -> FrozenSet[str]:
 
 
 def amd_keys(steps: Iterable[Any]) -> FrozenSet[str]:
-    """Keys of AMD steps: native ones and the `amd-` mirrors. These keep the
-    source_file_dependencies rules; the selector decides the rest."""
+    """Keys of AMD steps: native ones and the `amd-` mirrors. Governed by
+    `VLLM_CI_SELECTOR_AMD` (keep today's rules unless "on")."""
     from amd import is_amd_device
 
     return frozenset(
