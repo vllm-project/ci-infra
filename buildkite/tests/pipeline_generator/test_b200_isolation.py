@@ -21,6 +21,9 @@ def test_b200_jobs_do_not_inherit_host_state_or_cluster_credentials():
         "key": "token",
         "optional": True,
     }
+    env_values = {env["name"]: env["value"] for env in command["env"] if "value" in env}
+    assert env_values["NCCL_IB_HCA"] == "=mlx5_0"
+    assert env_values["UCX_NET_DEVICES"] == "mlx5_0:1,eth0,lo"
     # Keep existing job paths valid, but back them with per-job storage.
     assert {mount["mountPath"] for mount in command["volumeMounts"]} == {
         "/dev/shm",
