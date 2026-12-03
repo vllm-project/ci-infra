@@ -1,7 +1,9 @@
 import copy
-from step import Step
+
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
+from plugin.hf_token import get_hf_readonly_token_env
+from step import Step
 
 HF_HOME = "/root/.cache/huggingface"
 
@@ -48,10 +50,27 @@ nebius_h200_plugin_template = {
 h100_plugin_template = {
     "kubernetes": {
         "podSpec": {
+            "runtimeClassName": "nvidia",
+            "hostNetwork": False,
+            "automountServiceAccountToken": False,
+            "serviceAccountName": "h100-job",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "nodeSelector": {"vllm.ai/ci-pool": "h100-isolated"},
+            "dnsPolicy": "ClusterFirst",
+            "imagePullSecrets": [
+                {"name": "k8s-ecr-login-renew-docker-secret"},
+            ],
             "containers": [
                 {
                     "image": "",
                     "resources": {"limits": {"nvidia.com/gpu": ""}},
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
                     "volumeMounts": [
                         {"name": "devshm", "mountPath": "/dev/shm"},
                         {"name": "hf-cache", "mountPath": HF_HOME},
@@ -60,15 +79,7 @@ h100_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": HF_HOME},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -77,7 +88,7 @@ h100_plugin_template = {
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
                     "name": "hf-cache",
-                    "hostPath": {"path": "/mnt/hf-cache", "type": "DirectoryOrCreate"},
+                    "emptyDir": {},
                 },
             ],
         }
@@ -125,12 +136,17 @@ a100_plugin_template = {
     }
 }
 
+# B200 admission requires isolated per-job storage; never remount host caches.
 b200_plugin_template = {
     "kubernetes": {
         "podSpec": {
             "runtimeClassName": "nvidia",
-            "hostNetwork": True,
-            "dnsPolicy": "ClusterFirstWithHostNet",
+            "hostNetwork": False,
+            "automountServiceAccountToken": False,
+            "serviceAccountName": "b200-job",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "nodeSelector": {"vllm.ai/ci-pool": "b200-isolated"},
+            "dnsPolicy": "ClusterFirst",
             "imagePullSecrets": [
                 {"name": "k8s-ecr-login-renew-docker-secret"},
             ],
@@ -139,7 +155,9 @@ b200_plugin_template = {
                     "image": "",
                     "resources": {"limits": {"nvidia.com/gpu": ""}},
                     "securityContext": {
+                        "allowPrivilegeEscalation": False,
                         "capabilities": {
+                            "drop": ["ALL"],
                             "add": ["IPC_LOCK", "SYS_RESOURCE"],
                         },
                     },
@@ -152,15 +170,7 @@ b200_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/raid/hf_cache"},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -169,11 +179,11 @@ b200_plugin_template = {
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
                     "name": "raid",
-                    "hostPath": {"path": "/raid", "type": "DirectoryOrCreate"},
+                    "emptyDir": {},
                 },
                 {
                     "name": "shared",
-                    "hostPath": {"path": "/mnt/shared", "type": "DirectoryOrCreate"},
+                    "emptyDir": {},
                 },
             ],
         }
@@ -236,22 +246,18 @@ l4_plugin_template = {
     "kubernetes": {
         "metadata": {
             "annotations": {
-                # never let the autoscaler evict a running CI job
+                # Never let the autoscaler evict a running CI job.
                 "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
-                "karpenter.sh/do-not-disrupt": "true",  # future-proof
-            },
+                "karpenter.sh/do-not-disrupt": "true",
+            }
         },
         "podSpec": {
             "priorityClassName": "ci",
-            "serviceAccountName": "buildkite-gpu-jobs",
+            "serviceAccountName": "l4-job",
             "tolerations": [
-                {
-                    "key": "nvidia.com/gpu",
-                    "operator": "Exists",
-                    "effect": "NoSchedule",
-                }
+                {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
             ],
-            "nodeSelector": {"vllm.ci/gpu-pool": "l4x4"},
+            "nodeSelector": {"vllm.ai/ci-pool": "l4-isolated"},
             "containers": [
                 {
                     "image": "",
@@ -268,35 +274,25 @@ l4_plugin_template = {
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/fsx/hf_cache"},
                         {"name": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
-                        {
-                            "name": "BUILDKITE_ANALYTICS_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "buildkite-analytics-token",
-                                    "key": "token",
-                                    "optional": True,
-                                }
-                            },
-                        },
+                        get_hf_readonly_token_env(),
                     ],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
                 }
             ],
             "volumes": [
                 {"name": "devshm", "emptyDir": {"medium": "Memory", "sizeLimit": ""}},
-                {
-                    "name": "hf-cache",
-                    "hostPath": {"path": "/fsx/hf_cache", "type": "DirectoryOrCreate"},
-                },
+                {"name": "hf-cache", "emptyDir": {}},
             ],
+            "automountServiceAccountToken": False,
+            "hostNetwork": False,
+            "dnsPolicy": "ClusterFirst",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
         },
     }
 }

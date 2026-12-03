@@ -198,8 +198,8 @@ def test_amd_cpu_step_gets_only_the_repo_wide_retries():
         ("mi325_1", AgentQueue.AMD_MI325_1, True, "1", False),
         ("mi355_dpx", AgentQueue.AMD_MI355_DPX, False, "1", False),
         ("mi355_dpx", AgentQueue.AMD_MI355_DPX, True, "1", False),
-        ("mi300_dpx", AgentQueue.AMD_MI300_1, False, "1", False),
-        ("mi300_dpx", AgentQueue.AMD_MI300_1, True, "1", False),
+        ("mi300_dpx", AgentQueue.AMD_MI300_DPX, False, "1", True),
+        ("mi300_dpx", AgentQueue.AMD_MI300_DPX, True, "1", True),
     ],
 )
 def test_direct_amd_gpu_steps_use_dind_flag(
@@ -251,7 +251,7 @@ def test_direct_amd_gpu_steps_use_dind_flag(
         pod_patch = command_step.plugins[0]["kubernetes"]["podSpecPatch"]
         container = pod_patch["containers"][0]
         assert container["image"] == amd.AMD_NATIVE_BASE_IMAGE
-        if amd.AMD_DEVICE_CONFIGS[device].uses_dra:
+        if device.endswith("_dpx"):
             assert "resources" not in container
         else:
             assert container["resources"]["limits"]["amd.com/gpu"] == expected_gpu_count
@@ -354,28 +354,29 @@ def test_mi250_steps_share_one_queue_split_by_gpu_size(device, gpu_size):
     "device,gpu_size",
     [("mi300_dpx", "1"), ("mi300_dpx_2", "2"), ("mi300_dpx_4", "4")],
 )
-def test_mi300_dpx_steps_temporarily_run_on_mi300_queues(device, gpu_size):
-    """MI300 DPX jobs temporarily run on the full-GPU amd_mi300_<N> queues,
-    with an amd.com/gpu request instead of a DRA partition."""
+def test_mi300_dpx_steps_share_one_queue_split_by_gpu_size(device, gpu_size):
+    """MI300 DPX jobs (all partition counts) route to the unified
+    amd_mi300_dpx queue with a gpu_size tag, never to per-count sub-queues."""
     step = Step(
         label="MI300 DPX test",
         group="Direct AMD",
         key=f"amd-{device}",
         device=device,
         dind=False,
-        agent_tags={"queue": "other", "label": "x"},
+        agent_tags={"gpu_size": "99", "queue": "other", "label": "x"},
         commands=["pytest tests/foo.py"],
     )
 
     command_step = _render_single_step(step).steps[-1]
 
-    assert command_step.agents == {"queue": f"amd_mi300_{gpu_size}", "label": "x"}
+    assert command_step.agents == {
+        "queue": AgentQueue.AMD_MI300_DPX,
+        "gpu_size": gpu_size,
+        "label": "x",
+    }
     assert command_step.env["VLLM_CI_EXPECTED_GPU_COUNT"] == gpu_size
     pod_patch = command_step.plugins[0]["kubernetes"]["podSpecPatch"]
-    assert pod_patch["containers"][0]["resources"] == {
-        "limits": {"amd.com/gpu": gpu_size},
-        "requests": {"amd.com/gpu": gpu_size},
-    }
+    assert "resources" not in pod_patch["containers"][0]
 
 
 def test_rocm_debug_agent_setup_is_opt_in(monkeypatch):
@@ -409,7 +410,7 @@ def test_rocm_debug_agent_setup_is_opt_in(monkeypatch):
     [
         ("mi325_1", AgentQueue.AMD_MI325_1),
         ("mi355_dpx", AgentQueue.AMD_MI355_DPX),
-        ("mi300_dpx", AgentQueue.AMD_MI300_1),
+        ("mi300_dpx", AgentQueue.AMD_MI300_DPX),
     ],
 )
 def test_amd_mirror_uses_shared_gating_with_amd_dependency_fallback(
@@ -568,7 +569,7 @@ def test_rocm_stack_change_respects_noauto_and_only_step_keys(
     [
         ("mi325_1", AgentQueue.AMD_MI325_1),
         ("mi355_dpx", AgentQueue.AMD_MI355_DPX),
-        ("mi300_dpx", AgentQueue.AMD_MI300_1),
+        ("mi300_dpx", AgentQueue.AMD_MI300_DPX),
     ],
 )
 def test_dind_false_mirror_uses_native_runner_gating(fake_global_config, device, queue):
@@ -609,7 +610,7 @@ def test_dind_false_mirror_uses_native_runner_gating(fake_global_config, device,
     assert amd_command_step.plugins is not None
     pod_patch = amd_command_step.plugins[0]["kubernetes"]["podSpecPatch"]
     container = pod_patch["containers"][0]
-    if amd.AMD_DEVICE_CONFIGS[device].uses_dra:
+    if device.endswith("_dpx"):
         assert "resources" not in container
     else:
         assert container["resources"] == {
@@ -639,13 +640,37 @@ def test_native_amd_no_gpu_preserves_allocation_contract(device):
     container = command_step.plugins[0]["kubernetes"]["podSpecPatch"]["containers"][0]
     container_env = {entry["name"]: entry for entry in container["env"]}
     assert container_env["VLLM_CI_EXPECTED_GPU_COUNT"]["value"] == "0"
-    if amd.AMD_DEVICE_CONFIGS[device].uses_dra:
+    if device.endswith("_dpx"):
         assert "resources" not in container
     else:
         assert container["resources"] == {
             "limits": {"amd.com/gpu": "0"},
             "requests": {"amd.com/gpu": "0"},
         }
+
+
+@pytest.mark.parametrize("device", ["mi300_1", "mi355_dpx"])
+def test_native_amd_pods_can_trace_their_own_processes(device):
+    """vLLM's stack dump of a hung test's child processes needs SYS_PTRACE."""
+    step = Step(
+        label="Native AMD test",
+        group="Direct AMD",
+        device=device,
+        dind=False,
+        commands=["pytest tests/foo.py"],
+    )
+
+    command_step = next(
+        s
+        for s in _render_single_step(step).steps
+        if isinstance(s, buildkite_step.BuildkiteCommandStep)
+    )
+
+    container = command_step.plugins[0]["kubernetes"]["podSpecPatch"]["containers"][0]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"add": ["IPC_LOCK", "SYS_PTRACE"]},
+    }
 
 
 def test_untagged_mirror_defaults_to_dind(
