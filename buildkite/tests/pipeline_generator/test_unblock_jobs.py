@@ -5,6 +5,7 @@ import pytest
 
 import buildkite_step
 import unblock_jobs
+from amd import AMD_ALWAYS_RUN_STEP_KEYS
 from buildkite_step import BuildkiteCommandStep, BuildkiteGroupStep
 from pipeline_generator import write_deferred_steps
 
@@ -19,11 +20,11 @@ def _command(key, depends_on=None, deferred=False):
     )
 
 
-def _entry(key, group="g", depends_on=None):
+def _entry(key, group="g", depends_on=None, needs=None):
     step = {"label": key.title(), "key": key, "commands": [f"echo {key}"]}
     if depends_on:
         step["depends_on"] = depends_on
-    return {"group": group, "step": step}
+    return {"group": group, "step": step, **({"needs": needs} if needs else {})}
 
 
 def test_split_keeps_deferred_steps_out_of_the_pipeline():
@@ -71,10 +72,11 @@ def test_deferred_flag_is_not_serialized():
     assert "deferred" not in group.dict(exclude_none=True)["steps"][0]
 
 
-def test_pick_brings_deferred_dependencies_only():
+@pytest.mark.parametrize("edge", ["depends_on", "needs"])
+def test_pick_brings_deferred_dependencies_only(edge):
     entries = [
         _entry("image"),
-        _entry("a", depends_on=["image", "image-build"]),
+        _entry("a", **{edge: ["image", "image-build"]}),
         _entry("b"),
     ]
 
@@ -231,11 +233,21 @@ def test_submitting_nothing_offers_the_same_jobs_again(tmp_path, monkeypatch):
     assert unblock_jobs.UPLOADED_META_KEY not in agent.meta_data
 
 
-def test_write_deferred_steps_saves_what_the_input_step_offers(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "key, extra",
+    [
+        ("later", {}),
+        # Its build.sh waits for the base steps, with no depends_on edge.
+        ("image-build-amd", {"needs": sorted(AMD_ALWAYS_RUN_STEP_KEYS)}),
+    ],
+)
+def test_write_deferred_steps_saves_what_the_input_step_offers(
+    tmp_path, monkeypatch, key, extra
+):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BUILDKITE_JOB_ID", raising=False)
     groups = [
-        BuildkiteGroupStep(group="g", steps=[_command("later", deferred=True)]),
+        BuildkiteGroupStep(group="g", steps=[_command(key, deferred=True)]),
     ]
 
     group = write_deferred_steps(groups, ".buildkite")
@@ -243,13 +255,13 @@ def test_write_deferred_steps_saves_what_the_input_step_offers(tmp_path, monkeyp
     artifact_dir = tmp_path / ".buildkite" / unblock_jobs.DEFERRED_DIR
     saved = json.loads((artifact_dir / unblock_jobs.DEFERRED_FILE).read_text())
     assert saved["steps"] == [
-        {"group": "g", "step": groups[0].steps[0].dict(exclude_none=True)}
+        {"group": "g", "step": groups[0].steps[0].dict(exclude_none=True), **extra}
     ]
     assert (artifact_dir / unblock_jobs.SCRIPT_FILE).read_text() == open(
         unblock_jobs.__file__
     ).read()
     options = group["steps"][0]["fields"][1]["options"]
-    assert options == [{"label": "Later", "value": "later"}]
+    assert options == [{"label": key.title(), "value": key}]
 
 
 def test_amd_steps_are_listed_under_their_nvidia_group(tmp_path, monkeypatch):
