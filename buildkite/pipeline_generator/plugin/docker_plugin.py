@@ -108,6 +108,26 @@ b200_plugin_template = {
     ],
 }
 
+# Standalone Axis DGX B300 (8 GPUs, Docker plugin). Does not assume AWS /fsx;
+# propagates HF_HOME from the agent environment when configured on the host.
+b300_plugin_template = {
+    "image": "",
+    "always-pull": True,
+    "propagate-environment": True,
+    "gpus": "all",
+    "environment": [
+        "VLLM_USAGE_SOURCE=ci-test",
+        "NCCL_CUMEM_HOST_ENABLE=0",
+        "HF_HOME",
+        "HF_TOKEN",
+        "CODECOV_TOKEN",
+        "BUILDKITE_ANALYTICS_TOKEN",
+    ],
+    "volumes": [
+        "/dev/shm:/dev/shm",
+    ],
+}
+
 amd_zen5_plugin_template = {
     "image": "",
     "always-pull": True,
@@ -158,6 +178,8 @@ def get_docker_plugin(step: Step, image: str):
         plugin = copy.deepcopy(h200_plugin_template)
     elif step.device == DeviceType.B200:
         plugin = copy.deepcopy(b200_plugin_template)
+    elif step.device == DeviceType.B300:
+        plugin = copy.deepcopy(b300_plugin_template)
     elif step.device == DeviceType.AMD_ZEN5_CPU:
         plugin = copy.deepcopy(amd_zen5_plugin_template)
     elif step.device == DeviceType.ARM_CPU:
