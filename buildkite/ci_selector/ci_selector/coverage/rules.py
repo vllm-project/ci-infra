@@ -103,6 +103,10 @@ class RowKeys:
         # recorded under, for steps re-keyed after a rename. `key_for` reads
         # the row through the old id: the table filed it under that spelling.
         self.recorded_as: dict[str, str] = {}
+        # table-commit step_id -> mirror twin row keys in the table, captured
+        # before `restrict_to` so a parent missing its own row can still consult
+        # its mirror's recording even when the mirror is absent at `base`.
+        self.twin_row_keys: dict[str, list[str]] = {}
 
     @classmethod
     def resolve(cls, table: Table, repo: Path, ref: str) -> RowKeys:
@@ -153,6 +157,18 @@ class RowKeys:
             if pipeline.config.name in resolved.owners
             for step in pipeline.steps
         }
+        twin_map: dict[str, list[str]] = defaultdict(list)
+        for sid, step in resolved.steps.items():
+            parent_id = getattr(step, "mirror_of", None)
+            if not parent_id or parent_id not in resolved.steps:
+                continue
+            mirror_key = spellings.get(sid)
+            parent_key = spellings.get(parent_id)
+            if mirror_key:
+                twin_map[parent_id].append(mirror_key)
+            if parent_key:
+                twin_map[sid].append(parent_key)
+        resolved.twin_row_keys = dict(twin_map)
         return resolved
 
     @classmethod
@@ -258,6 +274,25 @@ class RowKeys:
         if self.spellings is None:
             return rest
         return self.spellings.get(step_id)
+
+    def twin_keys_for(self, step_id: str) -> list[str]:
+        """Mirror-twin row keys in the table for `step_id` (ADD-only fallback)."""
+        recorded_id = self.recorded_as.get(step_id, step_id)
+        if recorded_id in self.twin_row_keys:
+            return list(self.twin_row_keys[recorded_id])
+        out: list[str] = []
+        step = self.steps.get(step_id)
+        parent_id = getattr(step, "mirror_of", None)
+        if parent_id and parent_id in self.steps:
+            pk = self.key_for(parent_id)
+            if pk:
+                out.append(pk)
+        for sid, other in self.steps.items():
+            if getattr(other, "mirror_of", None) == step_id:
+                mk = self.key_for(sid)
+                if mk and mk not in out:
+                    out.append(mk)
+        return out
 
 
 @dataclass
@@ -705,34 +740,64 @@ def _add_from_rows(
     Failures match through the crosscheck's own matcher, since job slugs carry
     shard suffixes a raw key comparison misses.
     """
+    from ..codemap.hardware import exclusive_family_of_path, step_in_family
+
+    def _row_matches(
+        candidate_row,
+        step_obj,
+        foreign: set[str],
+        *,
+        cross_family: bool = False,
+    ) -> bool:
+        for f in query.files:
+            if f.proxy or not f.in_recorder_scope or f.path in foreign:
+                continue
+            if cross_family and step_obj is not None:
+                excl = exclusive_family_of_path(f.path)
+                if excl is not None and not step_in_family(step_obj, excl):
+                    continue
+            for name in f.names - set(unresolved.get(f.path, ())):
+                if (
+                    candidate_row.contains_call(f.path, name)
+                    and ran_changed_lines(candidate_row, f, name) is not False
+                    and table.discriminates(f.path, name)
+                ):
+                    return True
+        return False
+
     already = set(selection.selected)
+    mirror_added = 0
     for step_id in keys.candidates():
         if step_id in already:
             continue
         key = keys.key_for(step_id)
         row = table.row(key) if key else None
-        if row is None:
-            continue  # no row: the map decides, and the map did not pick it
-        foreign = _foreign(query, keys.steps.get(step_id), row, platform_mockers)
-        if any(
-            f.path not in foreign
-            and row.contains_call(f.path, name)
-            and ran_changed_lines(row, f, name) is not False
-            and table.discriminates(f.path, name)
-            # Stand-ins are drop evidence only. A file outside the recorder
-            # scope may still be in a row (tests/ is recorded before the
-            # selector reads it), and adds nothing until the scope says so.
-            for f in query.files
-            if not f.proxy and f.in_recorder_scope
-            for name in f.names - set(unresolved.get(f.path, ()))
-        ):
-            reading.added.append(step_id)
+        step_obj = keys.steps.get(step_id)
+        if row is not None:
+            foreign = _foreign(query, step_obj, row, platform_mockers)
+            if _row_matches(row, step_obj, foreign):
+                reading.added.append(step_id)
+            continue
+
+        # No row for this step in the table: check whether a recorded mirror
+        # twin ran a shared (non-foreign, non-exclusive) changed function.
+        for twin_key in keys.twin_keys_for(step_id):
+            twin_row = table.row(twin_key)
+            if twin_row is None:
+                continue
+            foreign = _foreign(query, step_obj, None, platform_mockers)
+            if _row_matches(twin_row, step_obj, foreign, cross_family=True):
+                reading.added.append(step_id)
+                mirror_added += 1
+                break
 
     # Counted here, above the failure scoring, so this is how often the half
     # fired at all. Below the early return it only counted adds on PRs that
     # also had an uncovered failure, which is almost none, so the histogram
     # read as though the half never ran.
     reading.reasons["row-adds-a-step-the-map-missed"] += len(reading.added)
+    if mirror_added:
+        reading.reasons["mirror-row-adds-unrecorded-step"] += mirror_added
     # Candidates `restrict_to` removed before this loop could see them. They
     # never enter `candidates()`, so without this they are invisible: not a
     # zero in the histogram, an absence from it.

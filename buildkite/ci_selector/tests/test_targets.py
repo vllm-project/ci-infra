@@ -372,3 +372,50 @@ def test_a_vllm_cli_step_routes_from_the_modules_its_entry_runs(state):
         "vllm/collect_env.py",
     ):
         assert step in select(state, [path]).selected, path
+
+
+def test_parallel_job_config_list_expands_all_shards(tmp_path):
+    """A sharded --config-list-file naming $$BUILDKITE_PARALLEL_JOB must expand
+    every shard file instead of marking the literal template dangling and
+    losing every model config inside (vllm#53093 leaked lm-eval-humming-f16-*)."""
+    cfg_dir = tmp_path / "tests" / "evals" / "gsm8k" / "configs" / "humming"
+    cfg_dir.mkdir(parents=True)
+    (tmp_path / "tests" / "evals" / "gsm8k" / "test_gsm8k_correctness.py").write_text(
+        "def test_gsm8k(): pass\n"
+    )
+    expected = []
+    for i in range(3):
+        p = cfg_dir / f"config-a100-shard-{i}.txt"
+        p.write_text(f"model-{i}.yaml\n")
+        expected.append(f"tests/evals/gsm8k/configs/humming/config-a100-shard-{i}.txt")
+
+    cmd = (
+        "pytest -s -v evals/gsm8k/test_gsm8k_correctness.py "
+        "--config-list-file=evals/gsm8k/configs/humming/config-a100-shard-$$BUILDKITE_PARALLEL_JOB.txt"
+    )
+    step = _wrap_step([cmd])
+    step.working_dir = "/vllm-workspace/tests"
+    step.parallelism = 3
+    st = map_step(tmp_path, step)
+    assert st.config_lists == expected
+    assert st.data_files == expected
+    assert not st.dangling
+
+    # Without explicit parallelism, globbing [0-9]* still finds every shard file.
+    step_no_par = _wrap_step([cmd])
+    step_no_par.working_dir = "/vllm-workspace/tests"
+    st_glob = map_step(tmp_path, step_no_par)
+    assert st_glob.config_lists == expected
+    assert not st_glob.dangling
+
+    # If no shard files exist at all, nothing is added (and _mark_dangling
+    # skips shell-variable templates as usual).
+    missing_cmd = (
+        "pytest -s -v evals/gsm8k/test_gsm8k_correctness.py "
+        "--config-list-file=evals/gsm8k/configs/humming/missing-$$BUILDKITE_PARALLEL_JOB.txt"
+    )
+    step_miss = _wrap_step([missing_cmd])
+    step_miss.working_dir = "/vllm-workspace/tests"
+    st_miss = map_step(tmp_path, step_miss)
+    assert not st_miss.config_lists
+    assert not st_miss.data_files
