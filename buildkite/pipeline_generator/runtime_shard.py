@@ -523,11 +523,16 @@ def plan(
         for (index, file), key in keys.items()
     }
 
-    def pack(part_seconds: float, fit: bool = False) -> Tuple:
-        """Cut each file over the budget into parts of about `part_seconds`,
+    def pack(
+        part_seconds: float,
+        fit: bool = False,
+        split_over: Optional[float] = None,
+    ) -> Tuple:
+        """Cut each file over the threshold into parts of about `part_seconds`,
         each within it if `fit`, then pack the units into the fewest shards
         within the budget."""
-        # One unit per file, or per part of a file over the budget.
+        # One unit per file, or per part of a file over the split threshold.
+        threshold = max_shard_seconds if split_over is None else split_over
         units = []  # (command index, file, part or None, seconds)
         whole = []  # per unit: its name if main timed it exactly and it can't be cut
         assigns: Dict[Tuple[int, str], Dict[str, int]] = {}
@@ -537,7 +542,7 @@ def plan(
             tests = file_tests.get(key) if key is not None else None
             selected = file in commands[index]["selected"]
             if (
-                seconds <= max_shard_seconds
+                seconds <= threshold
                 or not tests
                 or (selected and not exact[(index, file)])
             ):
@@ -614,6 +619,30 @@ def plan(
         coarser = pack(share)
         if max(coarser[5]) < max(loads):
             units, assigns, oversized, count, shard_of, loads, whole = coarser
+
+    # When a step already uses multiple shards, a large file that fits under
+    # max_shard_seconds (or an oversized file cut only to max_shard_seconds)
+    # can still leave one shard well above the even share. Try cutting files
+    # that already have per-test timings down to the even share (and half-share
+    # for tighter multi-command bin packing); keep a candidate only if it uses
+    # no more shards and improves the slowest shard or narrows the spread.
+    if count > 1 and file_tests:
+        total_seconds = sum(seconds_of.values())
+        even_share = total_seconds / count
+        targets = [even_share, even_share / 2, even_share / 3]
+        for target in targets:
+            if target <= 0 or target >= max_shard_seconds:
+                continue
+            balanced = pack(target, split_over=even_share)
+            if balanced[3] > count:
+                continue
+            cand_max, cur_max = max(balanced[5]), max(loads)
+            cand_spread = cand_max - min(balanced[5])
+            cur_spread = cur_max - min(loads)
+            if cand_max < cur_max - 1e-6 or (
+                abs(cand_max - cur_max) <= 1e-6 and cand_spread < cur_spread - 1e-6
+            ):
+                units, assigns, oversized, count, shard_of, loads, whole = balanced
 
     # One timed test over the budget sets the step's time whatever the count:
     # the fewest shards that are no slower save the jobs the rest would cost.

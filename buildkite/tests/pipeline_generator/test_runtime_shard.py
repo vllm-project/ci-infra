@@ -3339,3 +3339,113 @@ def test_coverage_job_embeds_and_decodes_the_generator_script(
     namespace = {"__name__": "embedded_coverage"}
     exec(command[-1], namespace)
     assert callable(namespace["main"])
+
+
+def test_plan_splits_sub_budget_file_with_timings_to_balance_multi_shard_step():
+    """When a step already needs multiple shards, a file under max_shard_seconds
+    that already has per-test timings (e.g. > testsOverMs) is split to match the
+    even share rather than leaving a straggler shard."""
+    cmd = "pytest -v -s tests/kernels/mamba"
+    big = "tests/kernels/mamba/test_mamba_ssm_ssd.py"
+    others = [f"tests/kernels/mamba/test_other_{i}.py" for i in range(6)]
+    timings = {
+        "setupMs": 27_000,
+        "buildNumber": 107524,
+        "files": [
+            {
+                "command": cmd,
+                "file": big,
+                "observedMs": 975_000,
+                "tests": [
+                    {"nodeid": f"{big}::test_single[{i}]", "observedMs": 490_000 / 2}
+                    for i in range(2)
+                ]
+                + [
+                    {"nodeid": f"{big}::test_cont[{i}]", "observedMs": 395_000 / 2}
+                    for i in range(2)
+                ]
+                + [
+                    {"nodeid": f"{big}::test_chunk", "observedMs": 90_000},
+                ],
+            },
+            *[
+                {"command": cmd, "file": f, "observedMs": 216_000}
+                for f in others
+            ],
+        ],
+    }
+    discovered = [{"command": cmd, "files": [big, *others], "selected": []}]
+    result = rs.plan(discovered, timings)
+    assert result["shards"] == 3
+    assert big in result["oversizedFiles"]
+    # Without balancing, shard 0 would be pinned at 975s while shards 1-2 take 648s
+    # (spread 327s). With balancing, max drops to 827s and spread drops to 121s.
+    assert max(result["estimates"]) < 850
+    assert max(result["estimates"]) - min(result["estimates"]) < 150
+
+
+def test_plan_balances_multi_command_oversized_files_around_heavy_test():
+    """Two oversized commands sharing shards pack finer parts around a single
+    heavy test without adding extra shards."""
+    cmd0 = "pytest -s -v tests/evals/test_eval.py --config=a.txt"
+    cmd1 = "pytest -s -v tests/evals/test_eval.py --config=b.yaml"
+    f = "tests/evals/test_eval.py"
+    small_durations = [233, 170, 156, 144, 142, 107, 99, 90, 77]
+    timings = {
+        "setupMs": 31_000,
+        "buildNumber": 107524,
+        "files": [
+            {
+                "command": cmd0,
+                "file": f,
+                "observedMs": sum(small_durations) * 1000,
+                "tests": [
+                    {"nodeid": f"{f}::test_eval[m{i}]", "observedMs": d * 1000}
+                    for i, d in enumerate(small_durations)
+                ],
+            },
+            {
+                "command": cmd1,
+                "file": f,
+                "observedMs": (1070 + 249) * 1000,
+                "tests": [
+                    {"nodeid": f"{f}::test_eval[heavy]", "observedMs": 1070_000},
+                    {"nodeid": f"{f}::test_eval[light]", "observedMs": 249_000},
+                ],
+            },
+        ],
+    }
+    discovered = [
+        {"command": cmd0, "files": [f], "selected": []},
+        {"command": cmd1, "files": [f], "selected": []},
+    ]
+    result = rs.plan(discovered, timings)
+    assert result["shards"] == 3
+    # Non-heavy shards (sum = 1467s) should balance closely around ~733s each.
+    non_heavy = sorted(result["estimates"])[:2]
+    assert non_heavy[1] - non_heavy[0] < 80
+
+
+def test_plan_does_not_split_single_shard_step_even_with_test_timings():
+    """A step that fits in one shard stays one shard even if per-test timings
+    are present."""
+    cmd = "pytest -v -s tests/a.py"
+    f = "tests/a.py"
+    timings = {
+        "setupMs": 20_000,
+        "buildNumber": 100,
+        "files": [
+            {
+                "command": cmd,
+                "file": f,
+                "observedMs": 980_000,
+                "tests": [
+                    {"nodeid": f"{f}::test_1", "observedMs": 490_000},
+                    {"nodeid": f"{f}::test_2", "observedMs": 490_000},
+                ],
+            }
+        ],
+    }
+    result = rs.plan([{"command": cmd, "files": [f], "selected": []}], timings)
+    assert result["shards"] == 1
+    assert result["oversizedFiles"] == []
