@@ -44,8 +44,10 @@ def test_b300_uses_standalone_docker_plugin(monkeypatch):
     assert plugin_cfg["image"] == "example/vllm:test"
     assert plugin_cfg["gpus"] == "all"
     assert "/dev/shm:/dev/shm" in plugin_cfg["volumes"]
+    assert "/root/.cache/huggingface:/root/.cache/huggingface" in plugin_cfg["volumes"]
     assert all("/fsx/" not in v for v in plugin_cfg["volumes"])
-    assert "HF_HOME" in plugin_cfg["environment"]
+    assert "HF_HOME=/root/.cache/huggingface" in plugin_cfg["environment"]
+    assert "HF_TOKEN" in plugin_cfg["environment"]
     assert all(not e.startswith("HF_HOME=/fsx") for e in plugin_cfg["environment"])
 
     step_plugin = _get_step_plugin(step)

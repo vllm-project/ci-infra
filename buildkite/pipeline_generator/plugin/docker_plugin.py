@@ -109,7 +109,10 @@ b200_plugin_template = {
 }
 
 # Standalone Axis DGX B300 (8 GPUs, Docker plugin). Does not assume AWS /fsx;
-# propagates HF_HOME from the agent environment when configured on the host.
+# bind-mounts a host HF cache into the container so models persist across jobs.
+# Confirm on dgxB300-01 that /root/.cache/huggingface is backed by large storage
+# (or update this mount to match the host's NVMe/RAID volume) and that HF_TOKEN
+# is exported in the agent environment.
 b300_plugin_template = {
     "image": "",
     "always-pull": True,
@@ -118,13 +121,14 @@ b300_plugin_template = {
     "environment": [
         "VLLM_USAGE_SOURCE=ci-test",
         "NCCL_CUMEM_HOST_ENABLE=0",
-        "HF_HOME",
+        "HF_HOME=/root/.cache/huggingface",
         "HF_TOKEN",
         "CODECOV_TOKEN",
         "BUILDKITE_ANALYTICS_TOKEN",
     ],
     "volumes": [
         "/dev/shm:/dev/shm",
+        "/root/.cache/huggingface:/root/.cache/huggingface",
     ],
 }
 
