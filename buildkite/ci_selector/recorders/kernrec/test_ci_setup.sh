@@ -9,11 +9,14 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/fixtures"
 cat > "$WORK/fixtures/sdk.c" <<'C'
 #include <stdint.h>
+#ifndef MINOR
+#define MINOR 3
+#endif
 #ifndef PATCH
 #define PATCH 2
 #endif
 int rocprofiler_get_version(uint32_t* major, uint32_t* minor, uint32_t* patch) {
-  *major = 1; *minor = 3; *patch = PATCH; return 0;
+  *major = 1; *minor = MINOR; *patch = PATCH; return 0;
 }
 C
 printf 'int tool(void) { return 0; }\n' > "$WORK/fixtures/tool.c"
@@ -44,19 +47,21 @@ int cuInit(unsigned flags) {
 }
 C
 mkdir -p "$WORK/fixtures/cuda"
-modes="cuda cuda-probe-ok cuda-probe-fail cuda-probe-hang cuda-recorded rocm rocm10 rocm-spawn rocm-fork rocm-forkserver missing-sdk missing-compiler failed-build wrong-version conflict stale disabled"
+modes="cuda cuda-probe-ok cuda-probe-fail cuda-probe-hang cuda-recorded rocm rocm10 rocm101 rocm102 rocm-spawn rocm-fork rocm-forkserver missing-sdk missing-compiler failed-build wrong-version conflict stale disabled"
 if command -v "${CC:-cc}" >/dev/null 2>&1; then
   "${CC:-cc}" -shared -fPIC "$WORK/fixtures/tool.c" -o "$WORK/fixtures/tool.so"
   "${CC:-cc}" -shared -fPIC "$WORK/fixtures/sdk.c" -o "$WORK/fixtures/sdk.so"
   "${CC:-cc}" -shared -fPIC -DPATCH=3 "$WORK/fixtures/sdk.c" -o "$WORK/fixtures/wrong-sdk.so"
   "${CC:-cc}" -shared -fPIC -DPATCH=5 "$WORK/fixtures/sdk.c" -o "$WORK/fixtures/rocm10-sdk.so"
+  "${CC:-cc}" -shared -fPIC -DMINOR=4 -DPATCH=1 "$WORK/fixtures/sdk.c" -o "$WORK/fixtures/rocm101-sdk.so"
+  "${CC:-cc}" -shared -fPIC -DMINOR=4 -DPATCH=2 "$WORK/fixtures/sdk.c" -o "$WORK/fixtures/rocm102-sdk.so"
   "${CC:-cc}" -shared -fPIC "$WORK/fixtures/cuda.c" -o "$WORK/fixtures/cuda/libcuda.so.1"
 else
   # No C compiler (the GitHub runner image has none): placeholder libraries,
   # and only the cases that never load them. The CUDA case is among them.
-  for lib in tool sdk wrong-sdk rocm10-sdk; do printf 'placeholder\n' > "$WORK/fixtures/$lib.so"; done
+  for lib in tool sdk wrong-sdk rocm10-sdk rocm101-sdk rocm102-sdk; do printf 'placeholder\n' > "$WORK/fixtures/$lib.so"; done
   modes="cuda cuda-recorded rocm-fork rocm-forkserver missing-sdk missing-compiler failed-build conflict stale disabled"
-  echo "no C compiler (${CC:-cc}): skipping rocm rocm10 rocm-spawn wrong-version cuda-probe-*"
+  echo "no C compiler (${CC:-cc}): skipping rocm rocm10 rocm101 rocm102 rocm-spawn wrong-version cuda-probe-*"
 fi
 
 for shell in bash sh; do
@@ -72,6 +77,8 @@ for mode in $modes; do
   mkdir -p "$case_dir/site"
   [[ "$mode" != wrong-version ]] || cp "$WORK/fixtures/wrong-sdk.so" "$case_dir/rocm/lib/librocprofiler-sdk.so"
   [[ "$mode" != rocm10 ]] || cp "$WORK/fixtures/rocm10-sdk.so" "$case_dir/rocm/lib/librocprofiler-sdk.so"
+  [[ "$mode" != rocm101 ]] || cp "$WORK/fixtures/rocm101-sdk.so" "$case_dir/rocm/lib/librocprofiler-sdk.so"
+  [[ "$mode" != rocm102 ]] || cp "$WORK/fixtures/rocm102-sdk.so" "$case_dir/rocm/lib/librocprofiler-sdk.so"
   [[ "$mode" != missing-sdk ]] || rm "$case_dir/rocm/lib/librocprofiler-sdk.so"
   if [[ "$mode" == stale ]]; then
     mkdir -p "$case_dir/checkout/.kernrec/job"
@@ -156,7 +163,7 @@ assert final["recordings"] == sorted(p.name for p in (root / "checkout/.kernrec/
 assert "recordings" not in initial["sidecar"]
 assert final["label"] == 'quoted "label"\nline'
 assert final["provenance"]["environment"]["HSA_OVERRIDE_GFX_VERSION"] == "9.4.2"
-assert final["collection_available"] == (mode.startswith("cuda") or mode in {"rocm", "rocm10", "rocm-spawn"})
+assert final["collection_available"] == (mode.startswith("cuda") or mode in {"rocm", "rocm10", "rocm101", "rocm102", "rocm-spawn"})
 job = root / "checkout/.kernrec/job"
 health = kernel_table._trace_health(job, sorted(job.glob("kern.*.txt")))
 if mode in {"cuda-probe-ok", "cuda-probe-fail", "cuda-probe-hang"}:
@@ -172,11 +179,11 @@ else:
     assert not (root / "probes").exists()
     if mode == "cuda-recorded":
         assert final["recordings"] == ["kern.5.txt"]
-if mode in {"rocm", "rocm10", "rocm-spawn"}:
+if mode in {"rocm", "rocm10", "rocm101", "rocm102", "rocm-spawn"}:
     assert initial["tool"] == str(root / "cache/libkernrec_rocm.so")
     assert initial["preload"] == str(root / "rocm/lib/librocprofiler-sdk.so") + ":" + previous_preload
     assert (root / "builds").read_text() == "build\n", "reuse the job's successful build"
-    assert final["provenance"]["versions"]["rocprofiler-sdk"] == ("1.3.5" if mode == "rocm10" else "1.3.2")
+    assert final["provenance"]["versions"]["rocprofiler-sdk"] == {"rocm10": "1.3.5", "rocm101": "1.4.1", "rocm102": "1.4.2"}.get(mode, "1.3.2")
     assert final["provenance"]["expected_rocprofiler_sdk"] == final["provenance"]["versions"]["rocprofiler-sdk"]
     assert initial["worker_method"] == "spawn"
     assert initial["worker_shutdown"] == ("17" if mode == "rocm-spawn" else "30")

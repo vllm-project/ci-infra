@@ -419,6 +419,28 @@ class _FileVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self.class_stack.pop()
 
+    def visit_For(self, node: ast.For) -> None:
+        if (
+            isinstance(node.target, ast.Name)
+            and isinstance(node.iter, (ast.Tuple, ast.List, ast.Set))
+            and node.iter.elts
+            and all(
+                isinstance(e, ast.Constant) and isinstance(e.value, str)
+                for e in node.iter.elts
+            )
+        ):
+            name = node.target.id
+            prev = self.options.get(name)
+            vals = {e.value for e in node.iter.elts}
+            old_options = self.options
+            self.options = {**old_options, name: (prev | vals) if prev else vals}
+            try:
+                self.generic_visit(node)
+            finally:
+                self.options = old_options
+            return
+        self.generic_visit(node)
+
     def visit_Import(self, node: ast.Import) -> None:
         sink = self._sink()
         for alias in node.names:

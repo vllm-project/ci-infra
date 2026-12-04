@@ -153,6 +153,7 @@ def test_build_sh_layout_renders_vllm_build_steps(ci_repo):
 
     gpu = steps["MoE"]
     assert gpu["depends_on"] == "image-build-amd"
+    assert gpu["env"]["VLLM_TEST_COMMANDS"].startswith("(command amd-smi || true)")
     pod = gpu["plugins"][0]["kubernetes"]["podSpecPatch"]
     assert pod["containers"][0]["image"] == f"{ci_repo}:build-$BUILDKITE_BUILD_ID"
     assert [v["name"] for v in pod["volumes"]] == ["devshm"]

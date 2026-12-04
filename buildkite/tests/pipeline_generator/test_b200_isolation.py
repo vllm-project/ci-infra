@@ -13,7 +13,17 @@ def test_b200_jobs_do_not_inherit_host_state_or_cluster_credentials():
     command = pod["containers"][0]
     assert command["securityContext"]["allowPrivilegeEscalation"] is False
     assert "ALL" in command["securityContext"]["capabilities"]["drop"]
-    assert not any(env["name"] == "HF_TOKEN" for env in command["env"])
+    # Only the read-only Hub token may be referenced; no other HF credential.
+    hf_env = [env for env in command["env"] if env["name"] == "HF_TOKEN"]
+    assert len(hf_env) == 1
+    assert hf_env[0]["valueFrom"]["secretKeyRef"] == {
+        "name": "hf-readonly-token",
+        "key": "token",
+        "optional": True,
+    }
+    env_values = {env["name"]: env["value"] for env in command["env"] if "value" in env}
+    assert env_values["NCCL_IB_HCA"] == "=mlx5_0"
+    assert env_values["UCX_NET_DEVICES"] == "mlx5_0:1,eth0,lo"
     # Keep existing job paths valid, but back them with per-job storage.
     assert {mount["mountPath"] for mount in command["volumeMounts"]} == {
         "/dev/shm",

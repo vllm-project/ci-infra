@@ -2,6 +2,7 @@ import copy
 
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
+from plugin.hf_token import get_hf_readonly_token_env
 from step import Step
 
 HF_HOME = "/root/.cache/huggingface"
@@ -78,6 +79,7 @@ h100_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": HF_HOME},
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -167,7 +169,16 @@ b200_plugin_template = {
                     "env": [
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
+                        # Isolated B200 pods run with hostNetwork=False, so the
+                        # host-netns RoCEv2 Ethernet NIC (mlx5_12) has no valid
+                        # GID in the pod netns and breaks NCCL GIN / UCX. Pin
+                        # both transports to the node-local full-PKey IB HCA
+                        # (mlx5_0) so single-node DeepEP v2 and NIXL work
+                        # without host networking.
+                        {"name": "NCCL_IB_HCA", "value": "=mlx5_0"},
+                        {"name": "UCX_NET_DEVICES", "value": "mlx5_0:1,eth0,lo"},
                         {"name": "HF_HOME", "value": "/raid/hf_cache"},
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -271,6 +282,7 @@ l4_plugin_template = {
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/fsx/hf_cache"},
                         {"name": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
+                        get_hf_readonly_token_env(),
                     ],
                     "securityContext": {
                         "allowPrivilegeEscalation": False,

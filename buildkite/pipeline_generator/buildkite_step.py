@@ -554,7 +554,7 @@ KERNREC_SKIP_STEPS = {
 # an entry also covers every key it prefixes.
 KERNREC_AMD_SKIP_STEP_PREFIXES = {
     # Dispatch tracing swaps each completion signal for a pooled one, and
-    # rocprofiler-sdk 1.3.5 can release it while HIP still uses it:
+    # rocprofiler-sdk (1.3.5, 1.4.1, 1.4.2) can release it while HIP still uses it:
     # SIGSEGV in pool<signal_t>::release <- AsyncSignalHandler after the
     # first mid-serving Triton JIT (vllm/ci #101909, #102057). 2 in ~58
     # recorded runs, 0 in ~900 unrecorded. Back on once the image's SDK
