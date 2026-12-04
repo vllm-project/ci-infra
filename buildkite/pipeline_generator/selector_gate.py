@@ -17,7 +17,8 @@ On by default for non-AMD steps. Two env vars override it for one build:
             deferring unselected ones into "Run more jobs". AMD fail-open
             guardrails (amd_run_all_patterns, ROCm stack files, AMD native
             runtime scripts) still run all AMD steps when matched
-    off     AMD steps keep today's rules
+    off     AMD steps keep today's rules and the ROCm kernel record is neither
+            fetched nor loaded (saving ~0.95 GB peak selector memory)
 
 PR, branch and main builds are selected; a main build diffs against its
 parent commit, as today's rules do there. Release-branch, nightly, AITER
@@ -45,6 +46,7 @@ under the Python that made the function record (`record_python`).
 """
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -57,6 +59,8 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Opt
 
 SELECTOR_ENV_VAR = "VLLM_CI_SELECTOR"
 SELECTOR_AMD_ENV_VAR = "VLLM_CI_SELECTOR_AMD"
+VALID_AMD_MODES = ("off", "shadow", "on")
+logger = logging.getLogger(__name__)
 DECISION_FILE = "ci_selector_decision.json"
 RECORD_VERSION = 1
 CI_INFRA_REPO = "https://github.com/vllm-project/ci-infra.git"
@@ -98,22 +102,44 @@ def mode() -> str:
     return value if value in ("on", "shadow") else "on"
 
 
+def amd_mode_warning() -> Optional[str]:
+    """Warning message when `VLLM_CI_SELECTOR_AMD` is non-empty and not one of
+    `off`, `shadow`, `on` (it fails safe to `shadow`); None otherwise."""
+    raw = os.getenv(SELECTOR_AMD_ENV_VAR)
+    if raw is None:
+        return None
+    value = raw.strip().lower()
+    if not value or value in VALID_AMD_MODES:
+        return None
+    return (
+        f"Unrecognized {SELECTOR_AMD_ENV_VAR}={raw!r}; expected one of "
+        f"{', '.join(VALID_AMD_MODES)}. Falling back to 'shadow'."
+    )
+
+
 def amd_mode() -> str:
     """ "shadow" (the default), "on", or "" for off.
 
     Follows the outer gate: `VLLM_CI_SELECTOR=off` turns AMD off too, and
     `VLLM_CI_SELECTOR=shadow` caps AMD to shadow so the global shadow switch
-    always guarantees nothing is applied. An unknown value reads as "shadow",
-    so a typo cannot quietly apply or silence AMD selection.
+    always guarantees nothing is applied. An unknown non-empty value logs a
+    warning and reads as "shadow", so a typo cannot quietly apply or silence
+    AMD selection.
     """
     outer = mode()
     if not outer:
         return ""
-    value = (os.getenv(SELECTOR_AMD_ENV_VAR) or "shadow").strip().lower()
+    raw = os.getenv(SELECTOR_AMD_ENV_VAR)
+    value = (raw or "shadow").strip().lower()
+    if not value or value == "shadow":
+        return "shadow"
     if value == "off":
         return ""
     if value == "on":
         return "on" if outer == "on" else "shadow"
+    warning = amd_mode_warning()
+    if warning:
+        logger.warning(warning)
     return "shadow"
 
 
@@ -175,6 +201,7 @@ def base_record(global_config: Dict[str, Any], gate_mode: str) -> Dict[str, Any]
         "version": RECORD_VERSION,
         "mode": gate_mode,
         "amd_mode": amd_mode(),
+        "amd_mode_warning": amd_mode_warning(),
         "build_number": os.getenv("BUILDKITE_BUILD_NUMBER"),
         "build_url": os.getenv("BUILDKITE_BUILD_URL"),
         "pipeline": global_config.get("name"),
@@ -402,12 +429,18 @@ def run_ci_select(repo: str, base: str, head: str, pipeline: str) -> Dict[str, A
         "fnrec": _latest("fnrec"),
         "kernrec": _latest("kernrec"),
     }
-    # The ROCm kernel pointer is optional: without it AMD steps get no kernel
+    # When VLLM_CI_SELECTOR_AMD=off, skip fetching/loading the ROCm kernel
+    # record entirely (saving ~0.95 GB peak memory). In shadow/on modes the
+    # ROCm kernel pointer is optional: without it AMD steps get no kernel
     # narrowing (code map + fnrec still decide) and CUDA decides alone.
-    try:
-        records["kernrec_rocm"] = _latest("kernrec", ROCM_KERNEL_POINTER)
-    except (OSError, ValueError) as error:
-        print(f"ci-selector: no ROCm kernel pointer ({error}); CUDA decides alone")
+    load_rocm = bool(amd_mode())
+    if load_rocm:
+        try:
+            records["kernrec_rocm"] = _latest("kernrec", ROCM_KERNEL_POINTER)
+        except (OSError, ValueError) as error:
+            print(f"ci-selector: no ROCm kernel pointer ({error}); CUDA decides alone")
+            records["kernrec_rocm"] = None
+    else:
         records["kernrec_rocm"] = None
     workdir = tempfile.mkdtemp(prefix="ci-selector-")
     branch = os.getenv("VLLM_CI_BRANCH") or "main"
@@ -463,32 +496,45 @@ def run_ci_select(repo: str, base: str, head: str, pipeline: str) -> Dict[str, A
             print(f"ci-selector: no ROCm kernel record ({error}); CUDA decides alone")
             # Keep `records` honest: only name what was actually loaded.
             records["kernrec_rocm"] = None
-    # Pass both kernel pairs through the selector's default loader env vars:
-    # --kernel-table / --kernel-symbol-map load a single pair and would leave
-    # ROCm out. No function table is passed: ci-select downloads the pinned one
-    # itself and parses it once (about 1 GB of JSON).
+    cuda_table = os.path.join(data, "kernel_table.json.gz")
+    cuda_map = os.path.join(data, "kernel_symbol_map.json.gz")
+    # No function table is passed: ci-select downloads the pinned one itself
+    # and parses it once (about 1 GB of JSON).
     env = {
         **os.environ,
         FNREC_COMMIT_ENV: records["fnrec"]["commit"],
-        KERNEL_TABLE_ENV: os.path.join(data, "kernel_table.json.gz"),
-        KERNEL_MAP_ENV: os.path.join(data, "kernel_symbol_map.json.gz"),
-        ROCM_KERNEL_TABLE_ENV: os.path.join(data, "kernel_table.rocm.json.gz"),
-        ROCM_KERNEL_MAP_ENV: os.path.join(data, "kernel_symbol_map.rocm.json.gz"),
+        KERNEL_TABLE_ENV: cuda_table,
+        KERNEL_MAP_ENV: cuda_map,
     }
+    select_cmd = run + [
+        "ci-select",
+        "--repo",
+        repo,
+        "--diff",
+        f"{base}...{head}",
+        "--emit-keys",
+        "--pipeline",
+        pipeline,
+        "--explain",
+        explain_path,
+    ]
+    if records["kernrec_rocm"]:
+        # Pass both kernel pairs through the selector's default loader env vars:
+        # --kernel-table / --kernel-symbol-map load a single pair and would
+        # leave ROCm out.
+        env[ROCM_KERNEL_TABLE_ENV] = os.path.join(data, "kernel_table.rocm.json.gz")
+        env[ROCM_KERNEL_MAP_ENV] = os.path.join(data, "kernel_symbol_map.rocm.json.gz")
+    else:
+        # Single-pair mode (VLLM_CI_SELECTOR_AMD=off or ROCm fetch unavailable):
+        # explicitly pin CUDA via CLI flags and drop ROCm env vars so ci-select
+        # never opens or loads a ROCm kernel record.
+        env.pop(ROCM_KERNEL_TABLE_ENV, None)
+        env.pop(ROCM_KERNEL_MAP_ENV, None)
+        select_cmd.extend(
+            ["--kernel-table", cuda_table, "--kernel-symbol-map", cuda_map]
+        )
     out = subprocess.run(
-        run
-        + [
-            "ci-select",
-            "--repo",
-            repo,
-            "--diff",
-            f"{base}...{head}",
-            "--emit-keys",
-            "--pipeline",
-            pipeline,
-            "--explain",
-            explain_path,
-        ],
+        select_cmd,
         env=env,
         capture_output=True,
         text=True,

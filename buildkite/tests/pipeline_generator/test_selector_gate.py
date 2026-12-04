@@ -52,21 +52,48 @@ def test_on_unless_switched_off(monkeypatch):
     assert selector_gate.mode() == ""
 
 
-def test_amd_mode_defaults_to_shadow_and_follows_outer_gate(monkeypatch):
+def test_amd_mode_defaults_to_shadow_and_follows_outer_gate(monkeypatch, caplog):
     assert selector_gate.amd_mode() == "shadow"
-    # a typo stays in shadow rather than quietly applying or silencing AMD
-    monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "bogus")
-    assert selector_gate.amd_mode() == "shadow"
+    assert selector_gate.amd_mode_warning() is None
+    # a typo stays in shadow rather than quietly applying or silencing AMD,
+    # and logs a clear warning
+    monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "enabled")
+    with caplog.at_level("WARNING", logger=selector_gate.__name__):
+        assert selector_gate.amd_mode() == "shadow"
+    assert any(
+        selector_gate.SELECTOR_AMD_ENV_VAR in r.message and "enabled" in r.message
+        for r in caplog.records
+    )
+    assert "enabled" in (selector_gate.amd_mode_warning() or "")
+    # empty/whitespace values fall back to default shadow without warning
+    caplog.clear()
+    monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "  ")
+    with caplog.at_level("WARNING", logger=selector_gate.__name__):
+        assert selector_gate.amd_mode() == "shadow"
+    assert not caplog.records
+    assert selector_gate.amd_mode_warning() is None
     monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "ON")
     assert selector_gate.amd_mode() == "on"
+    assert selector_gate.amd_mode_warning() is None
     monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "off")
     assert selector_gate.amd_mode() == ""
+    assert selector_gate.amd_mode_warning() is None
     # global shadow caps AMD to shadow; global off turns AMD off too
     monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "on")
     monkeypatch.setenv(selector_gate.SELECTOR_ENV_VAR, "shadow")
     assert selector_gate.amd_mode() == "shadow"
     monkeypatch.setenv(selector_gate.SELECTOR_ENV_VAR, "off")
     assert selector_gate.amd_mode() == ""
+
+
+def test_mistyped_amd_mode_is_recorded_in_decision_json(monkeypatch, caplog):
+    monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "enabled")
+    with caplog.at_level("WARNING", logger=selector_gate.__name__):
+        record = selector_gate.decide(PR, ["x"], _emission(["x"]))
+    assert record["amd_mode"] == "shadow"
+    assert record["amd_mode_warning"] is not None
+    assert "enabled" in record["amd_mode_warning"]
+    assert any("enabled" in r.message for r in caplog.records)
 
 
 def test_a_pr_build_records_the_selectors_keys():
@@ -579,6 +606,7 @@ class _Publishing:
 
     def __init__(self, rocm_error=None):
         self.reads = {"fnrec": 0, "kernrec": 0, "kernrec_rocm": 0}
+        self.urls = []
         self.rocm_error = rocm_error
 
     @staticmethod
@@ -586,6 +614,7 @@ class _Publishing:
         return {"build": build, "commit": f"{recorder}-{build}".ljust(40, "0")}
 
     def urlopen(self, url, timeout=None):
+        self.urls.append(url)
         if url.endswith("/table.json.gz"):
             return _Response(_table())
         recorder = url.split("/ci/")[1].split("/")[0]
@@ -708,6 +737,30 @@ def test_a_missing_rocm_kernel_record_is_non_fatal(
         if "ci-fetch-kernel-record" in c and "--backend" in c and "rocm" in c
     ]
     assert len(rocm_fetches) == (1 if rocm_error is None else 0)
+
+
+def test_amd_off_skips_rocm_kernel_pointer_fetch_and_load(monkeypatch):
+    """When VLLM_CI_SELECTOR_AMD=off, the gate neither fetches latest.rocm.json
+    nor downloads/loads the ROCm kernel record, avoiding ~0.95 GB peak memory."""
+    monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "off")
+    monkeypatch.setenv(selector_gate.ROCM_KERNEL_TABLE_ENV, "/stale/rocm_table.json.gz")
+    monkeypatch.setenv(selector_gate.ROCM_KERNEL_MAP_ENV, "/stale/rocm_map.json.gz")
+    publishing = _Publishing()
+    calls = _fake_selector_run(monkeypatch, publishing)
+
+    result = selector_gate.run_ci_select("/vllm", "a" * 40, "b" * 40, "vllm_ci")
+
+    assert not any(
+        u.endswith(f"/{selector_gate.ROCM_KERNEL_POINTER}") for u in publishing.urls
+    )
+    assert result["records"]["kernrec_rocm"] is None
+    kernel_fetches = [cmd for cmd, _ in calls if "ci-fetch-kernel-record" in cmd]
+    assert len(kernel_fetches) == 1
+    assert "--backend" not in kernel_fetches[0]
+    ((select, select_kw),) = [(c, kw) for c, kw in calls if "ci-select" in c]
+    assert "--kernel-table" in select and "--kernel-symbol-map" in select
+    assert selector_gate.ROCM_KERNEL_TABLE_ENV not in select_kw["env"]
+    assert selector_gate.ROCM_KERNEL_MAP_ENV not in select_kw["env"]
 
 
 def test_the_kernel_env_vars_match_ci_select_source():
