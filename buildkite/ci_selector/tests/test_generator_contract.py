@@ -316,8 +316,8 @@ def test_our_replica_behaves_like_the_generators_own_rule():
     those substituted parts, which have their own guards. Its `is_amd_device`
     is not substituted: the replica imports it, since it also covers the
     amd_cpu image builds, which `family_of_device` counts as CPU. The branches we
-    deliberately do not model (AITER nightly, NOAUTO, only_step_keys, nightly)
-    are pinned off here rather than left to chance.
+    deliberately do not model (AITER and ROCm nightlies, NOAUTO, only_step_keys,
+    nightly) are pinned off here rather than left to chance.
 
     Still an exec of the generator's source rather than a direct call, because
     the substitutions are the point: calling `_step_should_run` itself would
@@ -350,6 +350,7 @@ def test_our_replica_behaves_like_the_generators_own_rule():
         "List": List,
         "Step": SimpleNamespace,
         "get_global_config": lambda: config,
+        "amd_nightly": lambda config: None,
         "AMD_ALWAYS_RUN_STEP_KEYS": AMD_ALWAYS_RUN_STEP_KEYS,
         "AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES": list(
             AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES

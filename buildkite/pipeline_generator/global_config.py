@@ -28,6 +28,7 @@ class GlobalConfig(TypedDict):
     nightly: Optional[str] = "0"
     torch_nightly: Optional[str] = "0"
     aiter_nightly: Optional[str] = "0"
+    rocm_tot: Optional[str] = "0"
     run_all: bool = False
     # run_all comes only from cuda_only_run_all_patterns files: AMD steps skip it.
     cuda_only_run_all: bool = False
@@ -93,6 +94,7 @@ def init_global_config(pipeline_config_path: str):
         nightly=os.getenv("NIGHTLY", "0"),
         torch_nightly=os.getenv("TORCH_NIGHTLY", "0"),
         aiter_nightly=os.getenv("AITER_NIGHTLY", "0"),
+        rocm_tot=os.getenv("ROCM_TOT", "0"),
         run_all=run_all,
         cuda_only_run_all=run_all
         and not _should_run_all(
@@ -135,6 +137,16 @@ def get_global_config():
     if not config:
         raise ValueError("Global config not initialized")
     return config
+
+
+def amd_nightly(config: dict) -> Optional[str]:
+    """The flag of the scheduled AMD nightly this build is, if any: the newest
+    AITER (AITER_NIGHTLY) or ROCm (ROCM_TOT). Both run the same jobs."""
+    if config.get("aiter_nightly") == "1":
+        return "AITER_NIGHTLY"
+    if config.get("rocm_tot") == "1":
+        return "ROCM_TOT"
+    return None
 
 
 def _parse_only_step_keys(value: Optional[str]) -> Optional[FrozenSet[str]]:
