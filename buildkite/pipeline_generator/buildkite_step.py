@@ -34,7 +34,7 @@ from utils_lib.docker_utils import (
     get_ecr_cache_registry,
     get_torch_nightly_image,
 )
-from global_config import get_global_config
+from global_config import amd_nightly, get_global_config
 from plugin.k8s_plugin import get_k8s_plugin
 from plugin.docker_plugin import DOCKER_CHECKOUT_MOUNT_PATH, get_docker_plugin
 from constants import AgentQueue, DeviceType
@@ -1782,7 +1782,7 @@ def convert_group_step_to_buildkite_step(
 
 def _step_should_run(step: Step, list_file_diff: List[str]) -> bool:
     global_config = get_global_config()
-    if global_config["aiter_nightly"] == "1":
+    if amd_nightly(global_config):
         # Scheduled: nobody would unblock its steps, so NOAUTO does not apply.
         return step.key in global_config["only_step_keys"]
     if os.getenv("NOAUTO") == "1":

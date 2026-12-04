@@ -32,6 +32,7 @@ def fake_global_config(monkeypatch):
         "nightly": "0",
         "torch_nightly": "0",
         "aiter_nightly": "0",
+        "rocm_tot": "0",
         "run_all": False,
         "list_file_diff": [],
         "fail_fast": False,

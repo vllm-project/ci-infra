@@ -58,6 +58,8 @@ AMD_ROCM_STACK_FILES = (
     "docker/Dockerfile.rocm_base",
     "tools/vllm-rocm/therock_wheels.py",
 )
+# Picks the ROCm nightly a ROCM_TOT build's stack image installs.
+ROCM_TOT_RESOLVER = ".buildkite/scripts/rocm/select_rocm_nightly.py"
 AMD_ROCM_BASE_REFRESH_TIMEOUT_MINUTES = 9 * 60
 AMD_ROCM_BASE_REFRESH_NOOP_TIMEOUT_MINUTES = 15
 # vLLM builds AITER only for these (AITER_ROCM_ARCH in docker/Dockerfile.rocm_base).
@@ -140,8 +142,9 @@ def rocm_build_layout() -> bool:
 
 def rocm_ci_repo() -> str:
     """The trust rule: only non-PR builds of vllm-project/vllm main, not the
-    AITER nightly, write rocm/vllm-ci. A build triggered from another build is
-    excluded: a PR job can upload a trigger step with any branch and commit."""
+    AITER or ROCm nightly, write rocm/vllm-ci. A build triggered from another
+    build is excluded: a PR job can upload a trigger step with any branch and
+    commit."""
     repo = os.getenv("BUILDKITE_REPO", "")
     trusted = (
         os.getenv("BUILDKITE_PULL_REQUEST") == "false"
@@ -150,6 +153,7 @@ def rocm_ci_repo() -> str:
         and not os.getenv("BUILDKITE_TRIGGERED_FROM_BUILD_ID")
         and re.search(r"[/:]vllm-project/vllm(\.git)?$", repo)
         and os.getenv("AITER_NIGHTLY") != "1"
+        and os.getenv("ROCM_TOT") != "1"
     )
     return "rocm/vllm-ci" if trusted else "rocm/vllm-dev"
 

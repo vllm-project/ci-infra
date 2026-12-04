@@ -68,8 +68,9 @@ def _tests(steps):
 
 def test_bootstrap_passes_the_flag_off_by_default():
     passed = set(re.findall(r"^\s*-D (\w+):?=", BOOTSTRAP, re.M))
-    assert passed == set(_context(aiter_nightly="0")) - {"steps"}
+    assert passed == set(_context(aiter_nightly="0", rocm_tot="0")) - {"steps"}
     assert re.search(r'AITER_NIGHTLY:-\}" ]]; then\s+AITER_NIGHTLY=0', BOOTSTRAP)
+    assert re.search(r'ROCM_TOT:-\}" ]]; then\s+ROCM_TOT=0', BOOTSTRAP)
     # The nightly tests main as it is, docs-only changes included.
     assert re.search(r'"1" \]\]; then\s+DOCS_ONLY_DISABLE=1', BOOTSTRAP)
 
@@ -119,3 +120,9 @@ def test_nightly_runs_every_production_step_on_an_aiter_gpu_unblocked():
     # Optional steps run straight away, not behind a block step.
     assert not any("block" in step for step in steps.values())
     assert tests["Optional"]["depends_on"][0] == "image-build-amd"
+
+
+def test_rocm_tot_runs_every_production_step_unblocked():
+    steps = _render(rocm_tot="1")
+    assert set(_tests(steps)) == {"MoE", "Optional", "MI250"}
+    assert not any("block" in step for step in steps.values())
