@@ -32,7 +32,9 @@ from ..shell import command_lines, join_continuations
 from .step import Step
 
 VAR_PREFIX_RE = re.compile(r"^\"?\$\{?\w+\}?\"?/")
-PARALLEL_JOB_VAR_RE = re.compile(r"\$\$?\{?BUILDKITE_PARALLEL_JOB\}?")
+PARALLEL_JOB_VAR_RE = re.compile(
+    r"\$\$?(?:\{BUILDKITE_PARALLEL_JOB\}|BUILDKITE_PARALLEL_JOB(?!\w))"
+)
 
 FIND_XARGS_RE = re.compile(
     r"\bfind\s+(?P<dir>\S+)(?P<args>.*?)\|\s*xargs\b.*?\bpytest\b"

@@ -419,3 +419,69 @@ def test_parallel_job_config_list_expands_all_shards(tmp_path):
     st_miss = map_step(tmp_path, step_miss)
     assert not st_miss.config_lists
     assert not st_miss.data_files
+
+
+@pytest.mark.parametrize(
+    "var_expr",
+    [
+        "$BUILDKITE_PARALLEL_JOB",
+        "$$BUILDKITE_PARALLEL_JOB",
+        "${BUILDKITE_PARALLEL_JOB}",
+        "$${BUILDKITE_PARALLEL_JOB}",
+    ],
+)
+def test_parallel_job_var_forms_expand(tmp_path, var_expr):
+    cfg_dir = tmp_path / "tests" / "evals" / "gsm8k" / "configs"
+    cfg_dir.mkdir(parents=True)
+    (tmp_path / "tests" / "evals" / "gsm8k" / "test_gsm8k_correctness.py").write_text(
+        "def test_gsm8k(): pass\n"
+    )
+    for i in range(2):
+        (cfg_dir / f"shard-{i}.txt").write_text(f"model-{i}.yaml\n")
+
+    cmd = (
+        "pytest evals/gsm8k/test_gsm8k_correctness.py "
+        f"--config-list-file=evals/gsm8k/configs/shard-{var_expr}.txt"
+    )
+    step = _wrap_step([cmd])
+    step.working_dir = "/vllm-workspace/tests"
+    step.parallelism = 2
+    st = map_step(tmp_path, step)
+    assert st.config_lists == [
+        "tests/evals/gsm8k/configs/shard-0.txt",
+        "tests/evals/gsm8k/configs/shard-1.txt",
+    ]
+
+
+@pytest.mark.parametrize(
+    "var_expr",
+    [
+        "$BUILDKITE_PARALLEL_JOB_COUNT",
+        "$$BUILDKITE_PARALLEL_JOB_COUNT",
+        "${BUILDKITE_PARALLEL_JOB_COUNT}",
+    ],
+)
+def test_parallel_job_count_is_not_expanded(tmp_path, var_expr):
+    """$BUILDKITE_PARALLEL_JOB_COUNT shares a prefix with $BUILDKITE_PARALLEL_JOB
+    and must NEVER be expanded as a shard index."""
+    cfg_dir = tmp_path / "tests" / "evals" / "gsm8k" / "configs"
+    cfg_dir.mkdir(parents=True)
+    (tmp_path / "tests" / "evals" / "gsm8k" / "test_gsm8k_correctness.py").write_text(
+        "def test_gsm8k(): pass\n"
+    )
+    # Create files that WOULD match if $BUILDKITE_PARALLEL_JOB were mistakenly
+    # substituted inside $BUILDKITE_PARALLEL_JOB_COUNT.
+    for i in range(2):
+        (cfg_dir / f"shard-{i}_COUNT.txt").write_text(f"model-{i}.yaml\n")
+        (cfg_dir / f"shard-{i}.txt").write_text(f"model-{i}.yaml\n")
+
+    cmd = (
+        "pytest evals/gsm8k/test_gsm8k_correctness.py "
+        f"--config-list-file=evals/gsm8k/configs/shard-{var_expr}.txt"
+    )
+    step = _wrap_step([cmd])
+    step.working_dir = "/vllm-workspace/tests"
+    step.parallelism = 2
+    st = map_step(tmp_path, step)
+    assert not st.config_lists
+    assert not st.data_files
