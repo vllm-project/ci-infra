@@ -1056,3 +1056,90 @@ def test_a_row_that_launched_no_kernel_at_all_never_drops(tmp_path):
     r = _read(ev, sel, ["csrc/a.cu"], _keys("audit", "gpu"))
     assert r.dropped == ["vllm_ci:gpu"]
     assert r.reasons["row-launched-no-kernel-at-all"] == 1
+
+
+def test_rocm_kernel_record_failure_preserves_cuda_narrowing(
+    tmp_path, csrc_diff, monkeypatch
+):
+    """A corrupted, missing, or raising ROCm kernel record must only drop ROCm
+    kernel narrowing and leave CUDA csrc/ narrowing 100% intact."""
+    from ci_selector.coverage import source as source_mod
+
+    monkeypatch.delenv(KERNEL_UNMATCHED_ENV, raising=False)
+    root, base, head = csrc_diff
+    cuda = _evidence(
+        tmp_path,
+        {"launched": {"kernels": ["kA"]}, "silent": {"kernels": ["kOther"]}},
+        [_obj("csrc/a.cu", ["kA"])],
+    )
+    sel = _selection({"csrc/a.cu": ["launched", "silent"]})
+    state = _state(_Step("launched"), _Step("silent"))
+    no_table = Table(None, unavailable="no table")
+
+    # (1) Corrupt ROCm files on disk loaded via fetch_kernel_records().
+    cuda_dir = tmp_path / "cuda_ok"
+    cuda_dir.mkdir()
+    cuda_t = _table(
+        cuda_dir,
+        {"launched": {"kernels": ["kA"]}, "silent": {"kernels": ["kOther"]}},
+    )
+    cuda_m = _map(cuda_dir, [_obj("csrc/a.cu", ["kA"])])
+    bad_rocm_t = tmp_path / "bad_rocm_table.json.gz"
+    bad_rocm_m = tmp_path / "bad_rocm_map.json.gz"
+    bad_rocm_t.write_bytes(b"not valid gzip")
+    bad_rocm_m.write_bytes(b"{corrupt json")
+    monkeypatch.setenv("CI_SELECTOR_KERNEL_TABLE", str(cuda_t))
+    monkeypatch.setenv("CI_SELECTOR_KERNEL_SYMBOL_MAP", str(cuda_m))
+    monkeypatch.setenv("CI_SELECTOR_ROCM_KERNEL_TABLE", str(bad_rocm_t))
+    monkeypatch.setenv("CI_SELECTOR_ROCM_KERNEL_SYMBOL_MAP", str(bad_rocm_m))
+    records = source_mod.fetch_kernel_records()
+    d = decide(state, sel, root, base, head, table=no_table, kernels=records)
+    assert d.used_kernels and not d.kernel_note
+    assert d.dropped_by_kernels == {"vllm_ci:silent"}
+    assert d.steps == {"vllm_ci:launched"}
+
+    # (2) Unexpected exception raised while fetching ROCm pair.
+    real_fetch = source_mod.fetch_kernel_evidence
+
+    def fetch_boom(table_path=None, map_path=None):
+        if table_path == bad_rocm_t:
+            raise RuntimeError("rocm load exploded")
+        return real_fetch(table_path, map_path)
+
+    monkeypatch.setattr(source_mod, "fetch_kernel_evidence", fetch_boom)
+    records = source_mod.fetch_kernel_records()
+    d = decide(state, sel, root, base, head, table=no_table, kernels=records)
+    assert d.used_kernels and not d.kernel_note
+    assert d.dropped_by_kernels == {"vllm_ci:silent"}
+    assert d.steps == {"vllm_ci:launched"}
+
+    # (3) ROCm pair passes availability check, then raises during decide().
+    class _BrokenRocmMap:
+        available = True
+        unavailable = ""
+        backend = "rocm"
+        commit = "abc"
+        sources = frozenset()
+
+        def knows(self, path):
+            return path == "csrc/a.cu"
+
+    class _BrokenRocmTable:
+        available = True
+        unavailable = ""
+        commit = "abc"
+        build = 99
+
+        @property
+        def _rows(self):
+            raise RuntimeError("rocm table corrupted mid-read")
+
+    broken_rocm = KernelEvidence(_BrokenRocmTable(), _BrokenRocmMap())
+    for order in ([cuda, broken_rocm], [broken_rocm, cuda]):
+        d = decide(state, sel, root, base, head, table=no_table, kernels=order)
+        assert d.used_kernels and not d.kernel_note
+        assert d.dropped_by_kernels == {"vllm_ci:silent"}
+        assert d.steps == {"vllm_ci:launched"}
+        assert "cuda" in d.kernel_pair and "rocm" not in d.kernel_pair
+        assert len(d.kernel_warnings) == 1
+        assert "rocm table corrupted mid-read" in d.kernel_warnings[0]
