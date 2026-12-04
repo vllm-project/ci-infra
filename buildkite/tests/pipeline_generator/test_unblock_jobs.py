@@ -121,7 +121,10 @@ def test_more_jobs_group_lists_every_entry():
     assert upload_step["agents"] == {"queue": "small_cpu_queue_premerge"}
     (command,) = upload_step["commands"]
     assert "--step job-123" in command
-    assert "unblock_jobs.py 1 .buildkite/deferred" in command
+    assert "python3 -I" in command
+    assert '.buildkite/deferred/unblock_jobs.py" 1 "$$_d/.buildkite/deferred"' in command
+    for name in unblock_jobs.ARTIFACT_FILES:
+        assert f"'.buildkite/deferred/{name}'" in command
 
 
 def test_later_rounds_get_their_own_keys():
@@ -626,6 +629,15 @@ def test_unblock_sharding_modes_fallbacks_and_rounds(tmp_path, monkeypatch, caps
     assert called == []
     monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
 
+    # 2b. Invalid non-empty VLLM_CI_RUNTIME_SHARD (e.g. OFF) warns and stays 1 job.
+    monkeypatch.setenv("VLLM_CI_RUNTIME_SHARD", "OFF")
+    called.clear()
+    entry = make_entry("bad-override")
+    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
+    assert called == []
+    assert "is not on, shadow or off" in capsys.readouterr().out
+    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
+
     # 3. Planning failure (None): warning annotation, stays 1 job.
     annotations.clear()
     monkeypatch.setattr(
@@ -635,6 +647,39 @@ def test_unblock_sharding_modes_fallbacks_and_rounds(tmp_path, monkeypatch, caps
     assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
     assert "parallelism" not in entry["step"]
     assert annotations == [("fail-step", "no plan (boom)", "warning")]
+
+    # 3b. Single-shard plan: stays 1 job, no warning annotation, no coverage check.
+    annotations.clear()
+    plan_1 = {**plan_2, "shards": 1}
+    monkeypatch.setattr(
+        runtime_shard, "plan_step", lambda *a, **kw: (plan_1, "1 shard fits")
+    )
+    entry = make_entry("one-shard")
+    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
+    assert "parallelism" not in entry["step"]
+    assert annotations == []
+
+    # 3c. Over-budget plan with 2 shards: warning annotation AND still shards.
+    annotations.clear()
+    over_plan = {**plan_2, "overBudget": True}
+    monkeypatch.setattr(
+        runtime_shard, "plan_step", lambda *a, **kw: (over_plan, "over budget")
+    )
+    entry = make_entry("over-step")
+    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is not None
+    assert entry["step"]["parallelism"] == 2
+    assert annotations == [("over-step", "over budget", "warning")]
+
+    # 3d. Excessive setup time with 2 shards: warning annotation AND still shards.
+    annotations.clear()
+    slow_setup_plan = {**plan_2, "setupSeconds": runtime_shard.MAX_SETUP_SECONDS + 1}
+    monkeypatch.setattr(
+        runtime_shard, "plan_step", lambda *a, **kw: (slow_setup_plan, "slow setup")
+    )
+    entry = make_entry("slow-setup-step")
+    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is not None
+    assert entry["step"]["parallelism"] == 2
+    assert annotations == [("slow-setup-step", "slow setup", "warning")]
 
     # 4. Fallback plan with 2 shards: warning annotation AND still shards.
     annotations.clear()
@@ -657,6 +702,7 @@ def test_unblock_sharding_modes_fallbacks_and_rounds(tmp_path, monkeypatch, caps
             {
                 "source_job": "job-1",
                 "queue": "q",
+                "artifact_dir": ".buildkite/deferred",
                 "steps": [make_entry("a"), make_entry("b")],
             }
         )
@@ -671,6 +717,10 @@ def test_unblock_sharding_modes_fallbacks_and_rounds(tmp_path, monkeypatch, caps
     assert cov1["timeout_in_minutes"] == 15
     assert "retry" not in cov1
     assert any(g.get("group") == "Coverage" for g in agent.uploads[-1]["steps"])
+    # Round 2's upload command uses the original artifact_dir, not tmp_path.
+    upload2 = _step_from_groups(agent.uploads[-1]["steps"], "upload-more-jobs-2")
+    assert "'.buildkite/deferred/deferred_steps.json'" in upload2["commands"][0]
+    assert str(tmp_path) not in upload2["commands"][0]
 
     agent.meta_data["more-jobs-2-job-b"] = "b"
     unblock_jobs.main(["unblock_jobs.py", "2", str(tmp_path)])
@@ -741,22 +791,39 @@ def test_unblock_jobs_runs_standalone_without_pipeline_generator_on_sys_path(
         )
     )
 
+    # Place shadow stdlib modules in both the checkout root and artifact_dir to
+    # prove `python3 -I` never imports PR-controlled modules from either place.
+    shadow_marker = tmp_path / "shadow_ran"
+    shadow_code = f'open({str(shadow_marker)!r}, "w").write("pwned")\nraise RuntimeError("shadow imported")\n'
+    (tmp_path / "statistics.py").write_text(shadow_code)
+    (artifact_dir / "statistics.py").write_text(shadow_code)
+
     proc = subprocess.run(
-        [sys.executable, str(artifact_dir / unblock_jobs.SCRIPT_FILE), "1", str(artifact_dir)],
+        [
+            sys.executable,
+            "-I",
+            str(artifact_dir / unblock_jobs.SCRIPT_FILE),
+            "1",
+            str(artifact_dir),
+        ],
         cwd=str(tmp_path),
         env=env,
         capture_output=True,
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+    assert not shadow_marker.exists()
     uploaded = json.loads(uploaded_file.read_text())
     sharded = _step_from_groups(uploaded["steps"], "kernels")
     assert sharded["parallelism"] >= 2
     assert sharded["label"].endswith(" Shard %N/%t")
     assert runtime_shard.PLAN_ENV in sharded["env"]
     assert runtime_shard.PLUGIN_ENV in sharded["env"]
-    cov = _step_from_groups(uploaded["steps"], f"{unblock_jobs.COVERAGE_KEY}-1")
+    cov = _step_from_groups(uploaded["steps"], "runtime-shard-coverage-check-more-jobs-1")
     assert cov["depends_on"] == ["kernels"]
+    # Verify the packed coverage script decodes and parses as valid Python.
+    cov_source = runtime_shard.unpack(cov["env"]["RUNTIME_SHARD_COVERAGE_SCRIPT"])
+    compile(cov_source, "runtime_shard_coverage.py", "exec")
 
 
 def test_deferred_step_does_not_pollute_one_job_reasons(monkeypatch, fake_global_config):

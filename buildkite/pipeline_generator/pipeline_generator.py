@@ -529,6 +529,7 @@ def write_deferred_steps(
             {
                 "source_job": source_job,
                 "queue": queue,
+                "artifact_dir": artifact_dir,
                 "coverage_group": COLLECT_GROUP,
                 "coverage_timeout_in_minutes": COVERAGE_TIMEOUT_MINUTES,
                 "coverage_retry": ensure_infra_failure_retry(None),
@@ -547,9 +548,13 @@ def write_deferred_steps(
             source_file, os.path.join(artifact_dir, os.path.basename(source_file))
         )
     if os.getenv("BUILDKITE_JOB_ID"):
-        # Without these the input step has nothing to upload, so fail loudly.
+        # Upload only the explicitly named files so no PR-controlled file in
+        # artifact_dir can ride along as a bootstrap artifact.
+        patterns = ";".join(
+            f"{artifact_dir}/{name}" for name in unblock_jobs.ARTIFACT_FILES
+        )
         subprocess.run(
-            ["buildkite-agent", "artifact", "upload", f"{artifact_dir}/*"],
+            ["buildkite-agent", "artifact", "upload", patterns],
             check=True,
         )
     return unblock_jobs.more_jobs_group(entries, 1, artifact_dir, source_job, queue)
