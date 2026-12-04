@@ -449,6 +449,8 @@ def get_agent_queue(step: Step):
         return AgentQueue.B200
     elif step.device == DeviceType.B200_K8S:
         return AgentQueue.B200_K8S
+    elif step.device == DeviceType.B300:
+        return AgentQueue.B300_8
     elif step.device == DeviceType.INTEL_CPU:
         return AgentQueue.INTEL_CPU
     elif step.device == DeviceType.INTEL_HPU:
