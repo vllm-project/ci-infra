@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import random
 import re
 import shlex
 import signal
@@ -3339,3 +3340,253 @@ def test_coverage_job_embeds_and_decodes_the_generator_script(
     namespace = {"__name__": "embedded_coverage"}
     exec(command[-1], namespace)
     assert callable(namespace["main"])
+
+
+def test_plan_splits_sub_budget_file_with_timings_to_balance_multi_shard_step():
+    """When a step already needs multiple shards, a file under max_shard_seconds
+    that already has per-test timings (e.g. > testsOverMs) is split to match the
+    even share rather than leaving a straggler shard."""
+    cmd = "pytest -v -s tests/kernels/mamba"
+    big = "tests/kernels/mamba/test_mamba_ssm_ssd.py"
+    others = [f"tests/kernels/mamba/test_other_{i}.py" for i in range(6)]
+    timings = {
+        "setupMs": 27_000,
+        "buildNumber": 107524,
+        "files": [
+            {
+                "command": cmd,
+                "file": big,
+                "observedMs": 975_000,
+                "tests": [
+                    {"nodeid": f"{big}::test_single[{i}]", "observedMs": 490_000 / 2}
+                    for i in range(2)
+                ]
+                + [
+                    {"nodeid": f"{big}::test_cont[{i}]", "observedMs": 395_000 / 2}
+                    for i in range(2)
+                ]
+                + [
+                    {"nodeid": f"{big}::test_chunk", "observedMs": 90_000},
+                ],
+            },
+            *[
+                {"command": cmd, "file": f, "observedMs": 216_000}
+                for f in others
+            ],
+        ],
+    }
+    discovered = [{"command": cmd, "files": [big, *others], "selected": []}]
+    result = rs.plan(discovered, timings)
+    assert result["shards"] == 3
+    assert big in result["oversizedFiles"]
+    # Without balancing, shard 0 would be pinned at 975s while shards 1-2 take 648s
+    # (spread 327s). With balancing, max drops to 827s and spread drops to 121s.
+    assert max(result["estimates"]) < 850
+    assert max(result["estimates"]) - min(result["estimates"]) < 150
+
+
+def test_plan_balances_multi_command_oversized_files_reducing_slowest_shard():
+    """Two oversized commands sharing shards pack finer parts when doing so
+    strictly reduces the slowest shard without adding extra shards."""
+    cmd0 = "pytest -s -v tests/evals/test_eval.py --config=a.txt"
+    cmd1 = "pytest -s -v tests/evals/test_eval.py --config=b.yaml"
+    f = "tests/evals/test_eval.py"
+    small_durations = [233, 170, 156, 144, 142, 107, 99, 90, 77]
+    timings = {
+        "setupMs": 31_000,
+        "buildNumber": 107524,
+        "files": [
+            {
+                "command": cmd0,
+                "file": f,
+                "observedMs": sum(small_durations) * 1000,
+                "tests": [
+                    {"nodeid": f"{f}::test_eval[m{i}]", "observedMs": d * 1000}
+                    for i, d in enumerate(small_durations)
+                ],
+            },
+            {
+                "command": cmd1,
+                "file": f,
+                "observedMs": (800 + 350) * 1000,
+                "tests": [
+                    {"nodeid": f"{f}::test_eval[heavy]", "observedMs": 800_000},
+                    {"nodeid": f"{f}::test_eval[light]", "observedMs": 350_000},
+                ],
+            },
+        ],
+    }
+    discovered = [
+        {"command": cmd0, "files": [f], "selected": []},
+        {"command": cmd1, "files": [f], "selected": []},
+    ]
+    result = rs.plan(discovered, timings)
+    assert result["shards"] == 3
+    # Baseline cuts cmd0 into 2 parts (~610s, ~608s) and pairs light (350s)
+    # with 608s for a 958s slowest shard; finer parts bring max down to 829s.
+    assert max(result["estimates"]) < 850
+
+
+def test_plan_does_not_split_when_slowest_shard_cannot_improve():
+    """Do not split a file when doing so only narrows spread without strictly
+    reducing the slowest shard (e.g. pinned by a single indivisible file/test)."""
+    cmd = "pytest -v -s tests/pkg"
+    pinned = "tests/pkg/test_pinned.py"
+    splittable = "tests/pkg/test_splittable.py"
+    small = "tests/pkg/test_small.py"
+    timings = {
+        "setupMs": 20_000,
+        "buildNumber": 100,
+        "files": [
+            {"command": cmd, "file": pinned, "observedMs": 1050_000},
+            {
+                "command": cmd,
+                "file": splittable,
+                "observedMs": 900_000,
+                "tests": [
+                    {"nodeid": f"{splittable}::test_a", "observedMs": 450_000},
+                    {"nodeid": f"{splittable}::test_b", "observedMs": 450_000},
+                ],
+            },
+            {"command": cmd, "file": small, "observedMs": 300_000},
+        ],
+    }
+    discovered = [
+        {"command": cmd, "files": [pinned, splittable, small], "selected": []}
+    ]
+    result = rs.plan(discovered, timings)
+    assert result["shards"] == 3
+    assert max(result["estimates"]) == 1050.0
+    assert result["oversizedFiles"] == []
+    assert result["commands"][0]["split"] == {}
+
+
+def test_plan_never_adds_shards_when_baseline_trims_long_test(monkeypatch):
+    """Post-trim comparison guarantees balance-splitting never adds shards
+    above a baseline plan trimmed around a single over-budget test."""
+    cmd0 = "pytest -v -s tests/c0"
+    cmd1 = "pytest -v -s tests/c1"
+    f0 = "tests/c0/test_long.py"
+    f1 = "tests/c1/test_other.py"
+    f2 = "tests/c1/test_small.py"
+    timings = {
+        "setupMs": 30_000,
+        "buildNumber": 100,
+        "files": [
+            {
+                "command": cmd0,
+                "file": f0,
+                "observedMs": 1200_000,
+                "tests": [{"nodeid": f"{f0}::test_huge", "observedMs": 1200_000}],
+            },
+            {
+                "command": cmd1,
+                "file": f1,
+                "observedMs": 800_000,
+                "tests": [
+                    {"nodeid": f"{f1}::test_a", "observedMs": 400_000},
+                    {"nodeid": f"{f1}::test_b", "observedMs": 400_000},
+                ],
+            },
+            {"command": cmd1, "file": f2, "observedMs": 400_000},
+        ],
+    }
+    discovered = [
+        {"command": cmd0, "files": [f0], "selected": []},
+        {"command": cmd1, "files": [f1, f2], "selected": []},
+    ]
+    new_plan = rs.plan(discovered, timings)
+    monkeypatch.setattr(rs, "_BALANCE_MIN_GAIN_SECONDS", float("inf"))
+    base_plan = rs.plan(discovered, timings)
+    assert base_plan["shards"] == 2
+    assert new_plan["shards"] <= base_plan["shards"]
+    assert max(new_plan["estimates"]) <= max(base_plan["estimates"])
+
+
+def test_plan_fuzz_never_adds_shards_and_strictly_improves_slowest_shard(monkeypatch):
+    """Across 3,000 deterministic synthetic inputs, balance-splitting never
+    adds shards relative to the baseline plan and only changes the plan when
+    it strictly reduces the slowest shard."""
+    rng = random.Random(42)
+    improved = 0
+    for _ in range(3000):
+        n_cmds = rng.choice([1, 1, 2, 3])
+        setup_ms = rng.randint(0, 180) * 1000
+        commands = []
+        files_timings = []
+        for c in range(n_cmds):
+            cmd = f"pytest -v -s tests/c{c}"
+            n_files = rng.randint(1, 6)
+            c_files = []
+            for f in range(n_files):
+                fname = f"tests/c{c}/test_{f}.py"
+                c_files.append(fname)
+                if rng.random() < 0.35:
+                    dur = rng.randint(50, 600)
+                    files_timings.append(
+                        {"command": cmd, "file": fname, "observedMs": dur * 1000}
+                    )
+                else:
+                    n_funcs = rng.randint(1, 5)
+                    tests = []
+                    total_t = 0
+                    for fn in range(n_funcs):
+                        n_cases = rng.randint(1, 4)
+                        for k in range(n_cases):
+                            td = rng.randint(
+                                50, 1400 if rng.random() < 0.15 else 500
+                            )
+                            total_t += td
+                            nid = (
+                                f"{fname}::test_fn{fn}[{k}]"
+                                if n_cases > 1
+                                else f"{fname}::test_fn{fn}"
+                            )
+                            tests.append({"nodeid": nid, "observedMs": td * 1000})
+                    entry = {
+                        "command": cmd,
+                        "file": fname,
+                        "observedMs": total_t * 1000,
+                    }
+                    if total_t >= 700 or rng.random() < 0.5:
+                        entry["tests"] = tests
+                    files_timings.append(entry)
+            commands.append({"command": cmd, "files": c_files, "selected": []})
+        timings = {"setupMs": setup_ms, "buildNumber": 1, "files": files_timings}
+
+        new_plan = rs.plan(commands, timings)
+        with monkeypatch.context() as mp:
+            mp.setattr(rs, "_BALANCE_MIN_GAIN_SECONDS", float("inf"))
+            base_plan = rs.plan(commands, timings)
+
+        assert new_plan["shards"] <= base_plan["shards"]
+        if new_plan != base_plan:
+            assert max(new_plan["estimates"]) < max(base_plan["estimates"])
+            improved += 1
+
+    assert improved > 100
+
+
+def test_plan_does_not_split_single_shard_step_even_with_test_timings():
+    """A step that fits in one shard stays one shard even if per-test timings
+    are present."""
+    cmd = "pytest -v -s tests/a.py"
+    f = "tests/a.py"
+    timings = {
+        "setupMs": 20_000,
+        "buildNumber": 100,
+        "files": [
+            {
+                "command": cmd,
+                "file": f,
+                "observedMs": 980_000,
+                "tests": [
+                    {"nodeid": f"{f}::test_1", "observedMs": 490_000},
+                    {"nodeid": f"{f}::test_2", "observedMs": 490_000},
+                ],
+            }
+        ],
+    }
+    result = rs.plan([{"command": cmd, "files": [f], "selected": []}], timings)
+    assert result["shards"] == 1
+    assert result["oversizedFiles"] == []
