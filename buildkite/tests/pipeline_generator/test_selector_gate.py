@@ -723,7 +723,9 @@ def test_a_missing_rocm_kernel_record_is_non_fatal(
     and `records.kernrec_rocm` is recorded as None (never lying about a table
     that was not loaded)."""
     publishing = _Publishing(rocm_error=rocm_error)
-    calls = _fake_selector_run(monkeypatch, publishing, rocm_fetch_fails=rocm_fetch_fails)
+    calls = _fake_selector_run(
+        monkeypatch, publishing, rocm_fetch_fails=rocm_fetch_fails
+    )
 
     result = selector_gate.run_ci_select("/vllm", "a" * 40, "b" * 40, "vllm_ci")
 
@@ -858,7 +860,9 @@ def test_amd_on_respects_amd_run_all_fail_open_while_keeping_cuda_selected(
 
     by_key = {s.key: s for s in steps}
     # CUDA: selector's choice
-    assert buildkite_step._step_should_run(by_key["test-b"], pr_config["list_file_diff"])
+    assert buildkite_step._step_should_run(
+        by_key["test-b"], pr_config["list_file_diff"]
+    )
     assert not buildkite_step._step_should_run(
         by_key["test-a"], pr_config["list_file_diff"]
     )
@@ -944,9 +948,7 @@ def test_amd_on_fails_open_on_amd_native_runtime_scripts(
         assert buildkite_step._step_should_run(native, pr_config["list_file_diff"])
 
 
-def test_amd_on_run_all_decline_runs_all_non_optional_amd_steps(
-    pr_config, monkeypatch
-):
+def test_amd_on_run_all_decline_runs_all_non_optional_amd_steps(pr_config, monkeypatch):
     """On a selector run-all decline with VLLM_CI_SELECTOR_AMD=on, non-optional
     AMD steps run alongside non-optional CUDA steps; optional ones stay off."""
     monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "on")

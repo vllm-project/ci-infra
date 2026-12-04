@@ -25,9 +25,9 @@ parent commit, as today's rules do there. Release-branch, nightly, AITER
 nightly, run-all (the scheduled full CI runs), docs-only, AMD-only
 (`VLLM_CI_PLATFORM=amd`, unless `VLLM_CI_SELECTOR_AMD=on`) builds, and builds
 that already name their steps (`VLLM_CI_ONLY_STEP_KEYS`),
-keep today's rules. Any failure keeps them too: the selector cannot be fetched or run, it
-times out, it declines to name steps for another reason, or it names a step
-this generator does not know. When it declines because it cannot narrow the
+keep today's rules. Any failure keeps them too: the selector cannot be fetched
+or run, it times out, it declines to name steps for another reason, or it names
+a step this generator does not know. When it declines because it cannot narrow the
 diff at all (its own fail-open, "run-all: ..."), every non-optional step
 runs instead, as a run_all_patterns match would (AMD keeps today's rules
 unless `VLLM_CI_SELECTOR_AMD=on`).

@@ -50,8 +50,11 @@ import unblock_jobs
 EARLY_IMAGE_UPLOAD_ENV_VAR = "VLLM_CI_EARLY_IMAGE_UPLOAD"
 EARLY_IMAGE_PIPELINE_FILE = "pipeline-images.yaml"
 # The images that go up before the test selector answers: the CUDA image (the
-# selector's floor, so every non-docs build needs it) with its smoke test, and
-# the AMD image with the AMD base steps, which keep today's always-run rules.
+# selector's floor, so every non-docs build needs it) with its smoke test, plus
+# the AMD image and AMD base steps (AMD_ALWAYS_RUN_STEP_KEYS remain always-run
+# under both today's rules and VLLM_CI_SELECTOR_AMD=on; image-build-amd goes up
+# early too so selected AMD steps do not wait out the selector, though a build
+# with VLLM_CI_SELECTOR_AMD=on that selects no AMD GPU steps still builds it).
 # The other images (CPU, XPU, HPU, arm64, ...) go up with the pipeline, and
 # only when a selected step depends on them.
 EARLY_IMAGE_KEYS = (

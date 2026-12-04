@@ -51,14 +51,14 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-logger = logging.getLogger(__name__)
-
 from .coverage import freshness
-from .coverage.phase import DEFAULT_MODE, PhaseMode, mode_from_env
 from .coverage.kernels import KernelEvidence
+from .coverage.phase import DEFAULT_MODE, PhaseMode, mode_from_env
 from .coverage.rules import RowKeys, newest_commit, read_pr, unknown_names
 from .coverage.source import fetch_kernel_records, fetch_table
 from .coverage.table import Table
+
+logger = logging.getLogger(__name__)
 
 #: Set to re-enable the freshness gate, which is off by default. Governs both
 #: records: for the kernel record it means a csrc file whose source moved
@@ -175,7 +175,8 @@ def decide(
             unavail = pair.unavailable
         except Exception as exc:  # noqa: BLE001 - isolate each backend
             unavailable_notes.append(
-                f"{_pair_label(pair)} kernel record unusable ({type(exc).__name__}: {exc})"
+                f"{_pair_label(pair)} kernel record unusable "
+                f"({type(exc).__name__}: {exc})"
             )
             continue
         if unavail:
@@ -215,9 +216,7 @@ def decide(
             out.coverage_note = f"coverage unusable ({type(exc).__name__}: {exc})"
 
     if not available:
-        out.kernel_note = (
-            "; ".join(unavailable_notes) or "no kernel records configured"
-        )
+        out.kernel_note = "; ".join(unavailable_notes) or "no kernel records configured"
     else:
         try:
             changed, kernel_selection, protected = _prepare_kernel_context(
@@ -571,8 +570,8 @@ def _pair_label(pair) -> str:
         backend = pair.symbol_map.backend
         if isinstance(backend, str) and backend:
             return backend
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not read kernel pair backend label: %s", exc)
     return "unknown"
 
 
@@ -778,19 +777,32 @@ def _deferred_to_kernels(pairs: list[KernelEvidence], selection) -> frozenset[st
     for pair in pairs:
         try:
             if not pair.unavailable:
-                maps.append(pair.symbol_map)
-        except Exception:  # noqa: BLE001
+                maps.append((_pair_label(pair), pair.symbol_map))
+        except Exception as exc:  # noqa: BLE001 - isolate each backend
+            logger.warning(
+                "skipping %s kernel symbol map during csrc deferral: %s: %s",
+                _pair_label(pair),
+                type(exc).__name__,
+                exc,
+            )
             continue
     deferred = set()
     for p in selection.selected_by_file:
         if not p.startswith("csrc/"):
             continue
-        for sm in maps:
+        for label, sm in maps:
             try:
                 if sm.knows(p):
                     deferred.add(p)
                     break
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - isolate each backend
+                logger.warning(
+                    "skipping %s kernel symbol map lookup for %s: %s: %s",
+                    label,
+                    p,
+                    type(exc).__name__,
+                    exc,
+                )
                 continue
     return frozenset(deferred)
 
