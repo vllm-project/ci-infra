@@ -15,11 +15,16 @@ import os
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import runtime_shard
 
 DEFERRED_DIR = "deferred"
 DEFERRED_FILE = "deferred_steps.json"
 SCRIPT_FILE = "unblock_jobs.py"
+COVERAGE_SCRIPT_FILE = "runtime_shard_coverage.py"
+COVERAGE_KEY = "runtime-shard-coverage-check-more-jobs"
+RUNTIME_SHARD_ENV_VAR = "VLLM_CI_RUNTIME_SHARD"
 
 INPUT_KEY = "run-more-jobs"
 UPLOAD_KEY = "upload-more-jobs"
@@ -164,6 +169,113 @@ def pick(
     return selected, remaining
 
 
+def shard_entry(
+    entry: Dict[str, Any], root: str
+) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+    """Plan and apply runtime shards for one picked deferred step.
+
+    Mutates `entry["step"]` in place when the step splits into 2+ shards, and
+    returns `(step_key, coverage_commands)` for the round's coverage check.
+    Returns None when the step is not eligible, stays one job, or runs in
+    shadow/off mode.
+    """
+    spec = entry.get("shard")
+    if not spec:
+        return None
+    override = os.getenv(RUNTIME_SHARD_ENV_VAR)
+    if override == "off":
+        return None
+    mode = override if override in ("on", "shadow") else spec["mode"]
+    if mode not in ("on", "shadow"):
+        return None
+    step = entry["step"]
+    step_key = step["key"]
+    result, text = runtime_shard.plan_step(
+        step_key,
+        spec["commands"],
+        spec.get("working_dir"),
+        root,
+        spec["queue"],
+        spec.get("timeout_in_minutes"),
+    )
+    print(text)
+    if mode == "shadow":
+        runtime_shard.annotate(step_key, f"(shadow) {text}", "info")
+        return None
+    fallback = bool(result and result.get("fallbackPlan"))
+    if (
+        result is None
+        or fallback
+        or result["overBudget"]
+        or runtime_shard.setup_too_long(result)
+    ):
+        runtime_shard.annotate(step_key, text, "warning")
+    if result is None or result["shards"] < 2:
+        return None
+    is_amd = "amd_commands" in spec
+    base_commands = spec["amd_commands"] if is_amd else step["commands"]
+    shards, sharded_commands, env = runtime_shard.apply_plan(
+        step_key,
+        result,
+        len(spec["commands"]),
+        base_commands,
+        step.get("env"),
+        spec["checkout"],
+    )
+    step["parallelism"] = shards
+    step["label"] = f"{step['label']} Shard %N/%t"
+    if is_amd:
+        env["VLLM_TEST_COMMANDS"] = " && ".join(sharded_commands)
+    else:
+        step["commands"] = sharded_commands
+    step["env"] = env
+    artifact_paths = list(step.get("artifact_paths") or [])
+    if runtime_shard.COVERAGE_ARTIFACT_PATH not in artifact_paths:
+        artifact_paths.append(runtime_shard.COVERAGE_ARTIFACT_PATH)
+    step["artifact_paths"] = artifact_paths
+    plan = runtime_shard.unpack(env[runtime_shard.PLAN_ENV])
+    return step_key, runtime_shard.coverage_commands(plan, bool(step.get("soft_fail")))
+
+
+def coverage_check_step(
+    coverage_steps: Dict[str, List[Dict[str, Any]]],
+    round_number: int,
+    artifact_dir: str,
+    queue: str,
+    retry: Optional[Dict[str, Any]] = None,
+    timeout_in_minutes: int = 15,
+) -> Dict[str, Any]:
+    """The coverage check step for sharded steps uploaded in this round."""
+    source_path = os.path.join(artifact_dir, COVERAGE_SCRIPT_FILE)
+    if not os.path.exists(source_path):
+        source_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), COVERAGE_SCRIPT_FILE
+        )
+    with open(source_path) as f:
+        coverage_source = f.read()
+    step: Dict[str, Any] = {
+        "label": f":mag: Check every test ran (more jobs #{round_number})",
+        "key": f"{COVERAGE_KEY}-{round_number}",
+        "env": {
+            "RUNTIME_SHARD_COVERAGE_STEPS": json.dumps(coverage_steps),
+            "RUNTIME_SHARD_COVERAGE_SCRIPT": runtime_shard.pack(coverage_source),
+        },
+        "agents": {"queue": queue},
+        "commands": [
+            "python3 -I -c 'import base64,json,os,zlib;"
+            "exec(json.loads(zlib.decompress(base64.b64decode("
+            'os.environ["RUNTIME_SHARD_COVERAGE_SCRIPT"]))))\''
+        ],
+        "depends_on": list(coverage_steps),
+        "allow_dependency_failure": True,
+        "soft_fail": False,
+        "timeout_in_minutes": timeout_in_minutes,
+    }
+    if retry:
+        step["retry"] = retry
+    return step
+
+
 def _grouped(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for entry in entries:
@@ -216,7 +328,30 @@ def main(argv: List[str]) -> None:
             picked.update(_meta_data_get(key).split())
     selected, remaining = pick(entries, picked)
 
+    coverage_steps: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in selected:
+        sharded = shard_entry(entry, os.getcwd())
+        if sharded is not None:
+            step_key, commands = sharded
+            coverage_steps[step_key] = commands
+
     groups = _grouped(selected)
+    if coverage_steps:
+        groups.append(
+            {
+                "group": deferred.get("coverage_group", "Coverage"),
+                "steps": [
+                    coverage_check_step(
+                        coverage_steps,
+                        round_number,
+                        artifact_dir,
+                        deferred["queue"],
+                        deferred.get("coverage_retry"),
+                        deferred.get("coverage_timeout_in_minutes", 15),
+                    )
+                ],
+            }
+        )
     if remaining:
         groups.append(
             more_jobs_group(
