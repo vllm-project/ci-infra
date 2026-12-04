@@ -102,9 +102,12 @@ not-yet-uploaded steps they depend on. It then adds a new **Run more jobs** inpu
 rest, so more can be picked later.
 
 The left-out steps are written to `<output dir>/deferred/deferred_steps.json`,
-next to a copy of `unblock_jobs.py`, and uploaded as artifacts of the
-bootstrap job; the upload job runs that copy, so it uploads exactly what was
-generated. The input step also has an optional **Job keys** text field
+next to copies of `unblock_jobs.py`, `runtime_shard.py`,
+`runtime_shard_plugin.py` and `runtime_shard_coverage.py`, and uploaded as
+artifacts of the bootstrap job; the upload job runs that copy, so it uploads
+exactly what was generated, planning runtime shards (and a per-round coverage
+check step) lazily only for the steps picked. The input step also has an
+optional **Job keys** text field
 (`more-jobs`; later rounds use `more-jobs-2`, `more-jobs-3`, ...) that takes
 step keys one per line, so to pick through the API, unblock the input step
 with `{"fields": {"more-jobs": "<key>\n<key>"}}`.
