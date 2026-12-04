@@ -10,6 +10,7 @@ step for whatever is left, so more can be picked later.
 Runs on a plain CPU agent, so it uses the standard library only.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -17,14 +18,37 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import runtime_shard
-
 DEFERRED_DIR = "deferred"
 DEFERRED_FILE = "deferred_steps.json"
 SCRIPT_FILE = "unblock_jobs.py"
+RUNTIME_SHARD_FILE = "runtime_shard.py"
+PLUGIN_SCRIPT_FILE = "runtime_shard_plugin.py"
 COVERAGE_SCRIPT_FILE = "runtime_shard_coverage.py"
+ARTIFACT_FILES = (
+    DEFERRED_FILE,
+    SCRIPT_FILE,
+    RUNTIME_SHARD_FILE,
+    PLUGIN_SCRIPT_FILE,
+    COVERAGE_SCRIPT_FILE,
+)
 COVERAGE_KEY = "runtime-shard-coverage-check-more-jobs"
 RUNTIME_SHARD_ENV_VAR = "VLLM_CI_RUNTIME_SHARD"
+
+
+def _load_runtime_shard():
+    """Load runtime_shard.py by explicit path so isolated mode (`python3 -I`)
+    never needs the artifact directory or checkout on `sys.path`."""
+    module = sys.modules.get("runtime_shard")
+    if module is not None:
+        return module
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), RUNTIME_SHARD_FILE)
+    spec = importlib.util.spec_from_file_location("runtime_shard", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load {RUNTIME_SHARD_FILE} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["runtime_shard"] = module
+    spec.loader.exec_module(module)
+    return module
 
 INPUT_KEY = "run-more-jobs"
 UPLOAD_KEY = "upload-more-jobs"
@@ -115,10 +139,17 @@ def more_jobs_group(
                 ],
             }
         )
-    download = (
-        f"buildkite-agent artifact download '{artifact_dir}/*' . --step {source_job}"
+    downloads = " && ".join(
+        f"buildkite-agent artifact download '{artifact_dir}/{name}' \"$$_d/\" --step {source_job}"
+        for name in ARTIFACT_FILES
     )
-    run = f"python3 {artifact_dir}/{SCRIPT_FILE} {round_number} {artifact_dir}"
+    run = (
+        f'python3 -I "$$_d/{artifact_dir}/{SCRIPT_FILE}" '
+        f'{round_number} "$$_d/{artifact_dir}"'
+    )
+    command = (
+        f'_d=$$(mktemp -d) && trap \'rm -rf "$$_d"\' EXIT && {downloads} && {run}'
+    )
     return {
         "group": GROUP,
         "steps": [
@@ -138,7 +169,7 @@ def more_jobs_group(
                 "key": _round_key(UPLOAD_KEY, round_number),
                 "depends_on": [input_key],
                 "agents": {"queue": queue},
-                "commands": [f"{download} && {run}"],
+                "commands": [command],
             },
         ],
     }
@@ -182,14 +213,18 @@ def shard_entry(
     spec = entry.get("shard")
     if not spec:
         return None
-    override = os.getenv(RUNTIME_SHARD_ENV_VAR)
-    if override == "off":
-        return None
-    mode = override if override in ("on", "shadow") else spec["mode"]
-    if mode not in ("on", "shadow"):
-        return None
     step = entry["step"]
     step_key = step["key"]
+    override = os.getenv(RUNTIME_SHARD_ENV_VAR)
+    mode = override if override else spec["mode"]
+    if mode not in ("on", "shadow"):
+        if mode != "off":
+            print(
+                f"automatic_shard ignored on {step_key}: "
+                f"{RUNTIME_SHARD_ENV_VAR}={mode} is not on, shadow or off"
+            )
+        return None
+    runtime_shard = _load_runtime_shard()
     result, text = runtime_shard.plan_step(
         step_key,
         spec["commands"],
@@ -253,6 +288,7 @@ def coverage_check_step(
         )
     with open(source_path) as f:
         coverage_source = f.read()
+    runtime_shard = _load_runtime_shard()
     step: Dict[str, Any] = {
         "label": f":mag: Check every test ran (more jobs #{round_number})",
         "key": f"{COVERAGE_KEY}-{round_number}",
@@ -357,7 +393,7 @@ def main(argv: List[str]) -> None:
             more_jobs_group(
                 remaining,
                 round_number + 1,
-                artifact_dir,
+                deferred.get("artifact_dir", artifact_dir),
                 deferred["source_job"],
                 deferred["queue"],
             )
