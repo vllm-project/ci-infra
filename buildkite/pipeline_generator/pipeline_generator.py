@@ -19,6 +19,7 @@ from amd import (
 from buildkite_step import (
     AMD_GROUP,
     COLLECT_GROUP,
+    COVERAGE_TIMEOUT_MINUTES,
     PRECOMMIT_GROUP,
     BuildkiteGroupStep,
     _generate_step_key,
@@ -26,6 +27,7 @@ from buildkite_step import (
     _step_should_run,
     add_precommit_dependency,
     convert_group_step_to_buildkite_step,
+    ensure_infra_failure_retry,
     fnrec_collect_group,
     one_job_annotation,
     shard_coverage_check_step,
@@ -513,6 +515,8 @@ def write_deferred_steps(
     for group_step in deferred_group_steps:
         for step in group_step.steps:
             entry = {"group": group_step.group, "step": step.dict(exclude_none=True)}
+            if step.deferred_shard is not None:
+                entry["shard"] = step.deferred_shard
             if group_step.group == AMD_GROUP:
                 parent = step.key[len("amd-") :] if step.key.startswith("amd-") else ""
                 entry["list"] = f"AMD - {group_of_step.get(parent, 'Other')}"
@@ -521,10 +525,27 @@ def write_deferred_steps(
                 entries.append(entry)
     entries += sorted(amd_entries, key=lambda entry: entry["list"])
     with open(os.path.join(artifact_dir, unblock_jobs.DEFERRED_FILE), "w") as f:
-        json.dump({"source_job": source_job, "queue": queue, "steps": entries}, f)
-    shutil.copyfile(
-        unblock_jobs.__file__, os.path.join(artifact_dir, unblock_jobs.SCRIPT_FILE)
-    )
+        json.dump(
+            {
+                "source_job": source_job,
+                "queue": queue,
+                "coverage_group": COLLECT_GROUP,
+                "coverage_timeout_in_minutes": COVERAGE_TIMEOUT_MINUTES,
+                "coverage_retry": ensure_infra_failure_retry(None),
+                "steps": entries,
+            },
+            f,
+        )
+    runtime_shard_dir = os.path.dirname(os.path.abspath(runtime_shard.__file__))
+    for source_file in (
+        unblock_jobs.__file__,
+        runtime_shard.__file__,
+        os.path.join(runtime_shard_dir, f"{runtime_shard.PLUGIN_MODULE}.py"),
+        os.path.join(runtime_shard_dir, unblock_jobs.COVERAGE_SCRIPT_FILE),
+    ):
+        shutil.copyfile(
+            source_file, os.path.join(artifact_dir, os.path.basename(source_file))
+        )
     if os.getenv("BUILDKITE_JOB_ID"):
         # Without these the input step has nothing to upload, so fail loudly.
         subprocess.run(
