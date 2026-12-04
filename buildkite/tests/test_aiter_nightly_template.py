@@ -45,6 +45,7 @@ def _context(**overrides):
         "rocm_base_refresh_force": "0",
         "rocm_promote": "",
         "promote_pr": "",
+        "only_step_keys": None,
         "steps": STEPS,
         **overrides,
     }

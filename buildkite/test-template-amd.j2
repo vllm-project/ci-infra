@@ -320,16 +320,21 @@ rocm/vllm-ci:build-$BUILDKITE_BUILD_ID
           queue: amd-cpu
       {% endif %}
 
+    {# VLLM_CI_ONLY_STEP_KEYS (`/amd-ci retry` on a new commit): render only these
+       test steps, ungated, beside the usual build steps. #}
+    {% set sel = namespace(found=[], unknown=[]) %}
     {% for step in steps %}
     {# In the AITER nightly, only the GPUs AITER prebuilds kernels for:
        MI300 (gfx942) and MI355 (gfx950), AITER_ROCM_ARCH in Dockerfile.rocm_base. #}
     {% set aiter_step = "amdgfx942nightly" in (step.mirror_hardwares or []) or "amdgfx950nightly" in (step.mirror_hardwares or []) %}
     {% set skip_in_aiter_nightly = aiter_nightly == "1" and not aiter_step %}
     {% set mirrored = step.mirror_hardwares and mirror_hw in step.mirror_hardwares %}
-    {% if mirrored and not skip_in_aiter_nightly %}
+    {% set step_slug = amd_step_slug(step) | string %}
+    {% set selected = not only_step_keys or step_slug in only_step_keys %}
+    {% if mirrored and not skip_in_aiter_nightly and selected %}
+    {% set sel.found = sel.found + [step_slug] %}
 
     {% set ns = namespace(blocked=1) %}
-    {% set step_slug = amd_step_slug(step) %}
     {# With build.sh every GPU job is a pod; old checkouts keep their per-step dind choice. #}
     {% set native = amd_build_steps or step.dind == false %}
     {% set requested_timeout_in_minutes = step.timeout_in_minutes or default_amd_timeout_in_minutes %}
@@ -365,7 +370,7 @@ rocm/vllm-ci:build-$BUILDKITE_BUILD_ID
       {# A step is normally gated behind an Unblock button when it is optional or
          the change does not touch its files. A scheduled build of main has no
          change and nobody to click, so in the AITER nightly nothing is gated. #}
-      {% if aiter_nightly == "1" %}{% set step_gated = false %}{% endif %}
+      {% if aiter_nightly == "1" or only_step_keys %}{% set step_gated = false %}{% endif %}
       {% if step_gated %}
       - block: "Run {{ step.label }}"
         depends_on: image-build-amd
@@ -373,6 +378,7 @@ rocm/vllm-ci:build-$BUILDKITE_BUILD_ID
       {% endif %}
 
       - label: "{{ step.label }}"
+        key: {{ step_slug | tojson }}
         {% if step.dind == false and not amd_build_steps %}
         depends_on:
           - {{ "block-" ~ step_slug if step_gated else "image-build-amd" }}
@@ -485,4 +491,15 @@ rocm/vllm-ci:build-$BUILDKITE_BUILD_ID
 {{ amd_infra_retry('        ') }}
     {% endif %}
     {% endfor %}
+    {% for key in only_step_keys or [] %}
+    {% if key not in sel.found %}{% set sel.unknown = sel.unknown + [key] %}{% endif %}
+    {% endfor %}
+    {% if sel.unknown %}
+      - label: ":x: Unknown step keys"
+        key: "amd-unknown-step-keys"
+        depends_on: ~
+        command: {{ ("echo 'VLLM_CI_ONLY_STEP_KEYS names steps this pipeline does not have: " ~ (sel.unknown | join(", ")) ~ "' >&2; exit 1") | tojson }}
+        agents:
+          queue: amd-cpu
+    {% endif %}
     {% endif %}
