@@ -384,3 +384,19 @@ def test_compiled_extension_resolves_only_while_setup_py_builds_it(tmp_path):
         )
         assert graph.imports.get(TEST_FILE, set()) == {"vllm/models/amd/mtp.py"}
         assert sorted(s.lineno for s in graph.dynamic_sites) == expect_sites, setup_py
+
+
+def test_for_loop_over_literal_module_names_resolves_targets(tmp_path):
+    """A `for mod in ("vllm.foo", "external.bar"): import_module(mod)` fallback
+    loop (like vllm/_aiter_ops.py) binds `mod` to the literal tuple for the
+    loop body, linking in-repo targets and staying silent on external ones."""
+    source = (
+        "import importlib\n"
+        "\n"
+        "def _load():\n"
+        '    for mod in ("vllm.models.amd.mtp", "aiter.ops.flydsl.sparse_mla"):\n'
+        "        importlib.import_module(mod)\n"
+    )
+    graph = _mini_dispatch_repo(tmp_path, source, modules=["vllm.models.amd.mtp"])
+    assert graph.imports.get(TEST_FILE, set()) == {"vllm/models/amd/mtp.py"}
+    assert graph.dynamic_sites == []
