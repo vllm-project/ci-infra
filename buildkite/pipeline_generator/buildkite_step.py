@@ -274,10 +274,15 @@ def _get_timeout_in_minutes(
 
 
 # Each step gets its own GitHub commit status next to the build's. Buildkite
-# posts a step-level status per step, its parallel jobs folded, and the condition
-# keeps it to the final result (passed, failed, or errored as a timeout does): no
-# pending or running updates, so one request per step, and a retry that passes
-# turns a red status green. Soft fails post nothing.
+# posts a step-level status per step, its parallel jobs folded. The condition
+# keeps two of its writes: pending when the step is uploaded (state
+# waiting_for_dependencies, even without depends_on), so queued steps show, and
+# the result when it finishes or is canceled (a soft fail posts success "Soft
+# failed"), so a step that runs or is canceled doesn't stay pending. A step
+# whose dependency failed gets no further write: it stays pending until the
+# dependency is retried and the step runs. It drops the "Started..." write on
+# running, keeping two requests per step for GitHub's hourly limit. A retry
+# that passes turns a red status green.
 STEP_STATUS_PREFIX = "ci/step: "
 
 
@@ -305,15 +310,16 @@ class BuildkiteCommandStep(BaseModel):
 
     @computed_field
     def notify(self) -> List[Dict[str, Any]]:
-        """The step's result status, named by its label as written, so after
-        " Shard %N/%t" is added; GitHub doesn't render Buildkite's emoji."""
+        """The step's pending and result status, named by its label as written,
+        so after " Shard %N/%t" is added; GitHub doesn't render Buildkite's
+        emoji."""
         name = plain_label(self.label)
         return [
             {
                 "github_commit_status": {"context": STEP_STATUS_PREFIX + name},
                 "if": (
-                    'step.outcome == "passed" || step.outcome == "hard_failed"'
-                    ' || step.outcome == "errored"'
+                    'step.state == "waiting_for_dependencies"'
+                    ' || step.state == "finished" || step.state == "canceled"'
                 ),
             }
         ]

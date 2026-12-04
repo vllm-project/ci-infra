@@ -1,8 +1,8 @@
 from buildkite_step import BuildkiteCommandStep, BuildkiteGroupStep
 
-FINAL_RESULT = (
-    'step.outcome == "passed" || step.outcome == "hard_failed"'
-    ' || step.outcome == "errored"'
+PENDING_AND_RESULT = (
+    'step.state == "waiting_for_dependencies" || step.state == "finished"'
+    ' || step.state == "canceled"'
 )
 
 
@@ -22,7 +22,7 @@ def test_a_sharded_step_reports_one_status_named_without_its_shard_suffix():
             "github_commit_status": {
                 "context": "ci/step: (L4) PyTorch Compilation Passes"
             },
-            "if": FINAL_RESULT,
+            "if": PENDING_AND_RESULT,
         }
     ]
 
@@ -46,4 +46,4 @@ def test_steps_inside_a_group_carry_their_status_when_the_group_is_written():
     written = group.dict(exclude_none=True)["steps"][0]
 
     assert written["notify"][0]["github_commit_status"]["context"] == "ci/step: Kernels"
-    assert written["notify"][0]["if"] == FINAL_RESULT
+    assert written["notify"][0]["if"] == PENDING_AND_RESULT
