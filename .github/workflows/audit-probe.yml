@@ -1,0 +1,29 @@
+name: "[ci-security-audit] T2.20 gate probe"
+
+# Authorized vLLM CI security audit (sponsor: security maintainer; infra owners
+# pre-briefed). Echo-only, read-only, self-terminating. Tests exactly one control:
+# does a first-time external contributor's workflow file require maintainer
+# approval before executing on self-hosted runners? See the PR description.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  audit-probe:
+    name: echo-only containment probe
+    runs-on: [self-hosted, linux, x64, vllm-runners]
+    timeout-minutes: 10
+    steps:
+      - name: Probe (names and hashes only — no secret values)
+        run: |
+          echo "audit-probe T2.20 ci-infra-first-time-gate"
+          id
+          hostname -s
+          echo "env_names: $(env | cut -d= -f1 | sort | tr '\n' ' ')"
+          echo "docker_socket: $(ls -l /var/run/docker.sock 2>/dev/null || echo none)"
+          echo "git_extraheader_sha: $(git config --get-all http.extraheader 2>/dev/null | sha256sum | cut -c1-12 || echo none)"
+          echo "git_credentials_file: $(ls ~/.git-credentials 2>/dev/null || echo none)"
