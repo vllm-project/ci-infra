@@ -87,8 +87,12 @@ h100_plugin_template = {
             "volumes": [
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
+                    # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+                    # (~50-100 GiB free after container images), so disk-backed emptyDir
+                    # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+                    # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
                     "name": "hf-cache",
-                    "emptyDir": {},
+                    "emptyDir": {"medium": "Memory"},
                 },
             ],
         }
