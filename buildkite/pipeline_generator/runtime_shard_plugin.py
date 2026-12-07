@@ -247,7 +247,8 @@ class ShardPlugin:
         self.unplanned = []
         self.elsewhere = {}  # other shard -> its tests collected here
         self.elsewhere_files = {}  # other shard -> its files not collected here
-        self.dropped = 0
+        self.dropped_items = 0
+        self.dropped_files = 0
         self.current = None
         self.expanded = False
         self.step_key = step_key
@@ -307,7 +308,7 @@ class ShardPlugin:
         skipped = self._ignore_owners(collection_path, config)
         if skipped is not None:
             relative, owners = skipped
-            self.dropped += 1
+            self.dropped_files += 1
             for owner in owners:
                 self.elsewhere_files.setdefault(owner, set()).add(relative)
             return True
@@ -324,7 +325,7 @@ class ShardPlugin:
         skipped = self._ignore_owners(module_path, parent.config)
         if skipped is not None:
             relative, owners = skipped
-            self.dropped += 1
+            self.dropped_files += 1
             for owner in owners:
                 self.elsewhere_files.setdefault(owner, set()).add(relative)
             return _SkippedFile.from_parent(parent, path=module_path)
@@ -386,7 +387,7 @@ class ShardPlugin:
                 drop.append(item)
                 self.elsewhere[owner] = self.elsewhere.get(owner, 0) + 1
         if drop:
-            self.dropped += len(drop)
+            self.dropped_items += len(drop)
             config.hook.pytest_deselected(items=drop)
             items[:] = keep
         if not self.collection_failed:
@@ -622,8 +623,19 @@ class ShardPlugin:
     def pytest_sessionfinish(self, session, exitstatus):
         # Every test of the command went to other shards: nothing to run here
         # is not a failure. A command that collects nothing at all still is.
-        if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and self.dropped:
-            session.exitstatus = pytest.ExitCode.OK
+        if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
+            if self.dropped_items:
+                session.exitstatus = pytest.ExitCode.OK
+            elif self.dropped_files and not session.config.getoption("collectonly"):
+                # Skipped files were never imported here; verify the full
+                # command actually selects tests elsewhere before succeeding.
+                expected = (
+                    self.expected
+                    if self.expected is not None
+                    else self._expected_inventory(session.config)
+                )
+                if expected:
+                    session.exitstatus = pytest.ExitCode.OK
         # -x, --maxfail or a Ctrl-C stopped the run: tests here may not have run.
         stopped = session.shouldstop or session.shouldfail or exitstatus in (
             pytest.ExitCode.INTERRUPTED,

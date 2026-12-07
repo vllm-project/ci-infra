@@ -4084,6 +4084,57 @@ def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
     ]
 
 
+def test_plugin_keeps_exit_5_for_empty_selection_across_multiple_shards(tmp_path):
+    """When explicit file args belong to different shards and a filter matches
+    zero tests across the entire command, every shard still exits 5; when a
+    filter matches tests only in another shard, the empty shard exits 0."""
+    _project(
+        tmp_path,
+        {
+            "pkg/test_a.py": "def test_in_a(): pass\n",
+            "pkg/test_b.py": "def test_in_b(): pass\n",
+        },
+    )
+    empty_cmd = "pytest -v pkg/test_a.py pkg/test_b.py -k NO_SUCH_TEST_112233"
+    empty_plan = {
+        "shards": 2,
+        "commands": [
+            {
+                "args": shlex.split(empty_cmd)[1:],
+                "prefix": "tests/",
+                "label": "Command (1/1)",
+                "files": {"tests/pkg/test_a.py": 0, "tests/pkg/test_b.py": 1},
+                "split": {},
+                "position": 0,
+            }
+        ],
+    }
+    for shard in (0, 1):
+        run = _run(tmp_path, empty_cmd, empty_plan, shard)
+        assert run.returncode == 5, (shard, run.stdout + run.stderr)
+
+    other_cmd = "pytest -v pkg/test_a.py pkg/test_b.py -k test_in_b"
+    other_plan = {
+        "shards": 2,
+        "commands": [
+            {
+                "args": shlex.split(other_cmd)[1:],
+                "prefix": "tests/",
+                "label": "Command (1/1)",
+                "files": {"tests/pkg/test_a.py": 0, "tests/pkg/test_b.py": 1},
+                "split": {},
+                "position": 0,
+            }
+        ],
+    }
+    run0 = _run(tmp_path, other_cmd, other_plan, 0)
+    run1 = _run(tmp_path, other_cmd, other_plan, 1)
+    assert run0.returncode == 0, run0.stdout + run0.stderr
+    assert run1.returncode == 0, run1.stdout + run1.stderr
+    assert _ran(run0.stdout) == []
+    assert _ran(run1.stdout) == ["pkg/test_b.py::test_in_b"]
+
+
 def test_plugin_spreads_unseen_cases_of_case_split_function_across_its_shards(
     tmp_path, monkeypatch
 ):
