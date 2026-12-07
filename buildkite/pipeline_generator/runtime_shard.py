@@ -1083,36 +1083,27 @@ def plan(
                 continue
             if is_better(candidate, best):
                 best = candidate
-            if target.file not in candidate.planned[target.command_index]["split"]:
-                # Cracking this unit collapsed its file back onto one shard;
-                # block this unit so we never re-crack the restored whole file.
-                blocked.add(
-                    (target.command_index, target.file, target.kind, target.name)
+            # Keep exploring from the raw cracked units so another file's
+            # temporary collapse never reverts already-cracked work; `best`
+            # always comes from collapse-restored `candidate`.
+            if candidate.units == next_units:
+                working = candidate
+            else:
+                raw_count, raw_shard_of, raw_loads, raw_long_test = _pack_and_trim(
+                    next_units
                 )
-                # If a file's intermediate function split collapsed, keep
-                # exploring its crackable functions' cases on a multi-shard
-                # pack while leaving `best` protected by collapse-restore.
-                if target.kind == "file" and any(
-                    can_crack(child, blocked) for child in children
-                ):
-                    raw_count, raw_shard_of, raw_loads, raw_long_test = _pack_and_trim(
-                        next_units
-                    )
-                    if raw_count > 1 or max(raw_loads) > max_shard_seconds:
-                        working = _Candidate(
-                            units=next_units,
-                            count=raw_count,
-                            shard_of=raw_shard_of,
-                            loads=raw_loads,
-                            known_max_load=max(raw_loads),
-                            long_test=raw_long_test,
-                            planned=[],
-                            oversized=[],
-                            extra_file_shards=0,
-                            packed_bytes=0,
-                        )
-                continue
-            working = candidate
+                working = _Candidate(
+                    units=next_units,
+                    count=raw_count,
+                    shard_of=raw_shard_of,
+                    loads=raw_loads,
+                    known_max_load=max(raw_loads),
+                    long_test=raw_long_test,
+                    planned=[],
+                    oversized=[],
+                    extra_file_shards=0,
+                    packed_bytes=0,
+                )
 
     units = best.units
     count = best.count

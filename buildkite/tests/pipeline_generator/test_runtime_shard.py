@@ -3803,6 +3803,45 @@ def test_collapsed_intermediate_function_split_still_cracks_function_cases():
     }
 
 
+def test_temporary_collapse_of_one_file_does_not_lose_remaining_splits():
+    """When cracking multiple oversized files causes one file to temporarily
+    collapse onto a single shard, preserving the raw cracked search state lets
+    the remaining oversized functions continue cracking until all shards fit."""
+    cmd = "pytest -v suite"
+    commands = [
+        {
+            "command": cmd,
+            "files": ["tests/a.py", "tests/b.py", "tests/c.py"],
+            "selected": [],
+        }
+    ]
+    timings = _timings(cmd, {"a.py": 2200, "b.py": 2700, "c.py": 2100})
+    timings = _with_tests(
+        timings,
+        "a.py",
+        {"test_a1[0]": 200, "test_a1[1]": 400, "test_a2[0]": 300, "test_a2[1]": 200},
+    )
+    timings = _with_tests(
+        timings,
+        "b.py",
+        {"test_b1[0]": 500, "test_b1[1]": 100, "test_b2[0]": 700, "test_b2[1]": 500},
+    )
+    timings = _with_tests(
+        timings,
+        "c.py",
+        {"test_c1[0]": 600, "test_c1[1]": 100, "test_c2[0]": 800, "test_c2[1]": 600},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 5
+    assert not result["overBudget"]
+    assert max(result["estimates"]) <= rs.MAX_SHARD_SECONDS
+    assert set(result["commands"][0]["split"]) == {
+        "tests/a.py",
+        "tests/b.py",
+        "tests/c.py",
+    }
+
+
 def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
     """A split file owned only by shards [0, 1] of a 3-shard step is never
     imported by shard 2, including with explicit file args, `--deselect`, or
