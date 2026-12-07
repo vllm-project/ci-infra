@@ -3379,9 +3379,9 @@ def test_plan_cracks_medium_file_to_reduce_shard_count():
 
 
 def test_plan_cracks_sub_budget_straggler_file_by_function_only():
-    """A 16.2-min file alongside smaller files (Mamba MI250 shape: [16.2m, 10.8m,
-    10.8m]) cracks by function to flatten the straggler without splitting any
-    other file or listing individual parametrized case IDs."""
+    """A 16.2-min file alongside two 10.8-min files cracks by function to
+    flatten the straggler without splitting any other file or listing
+    individual parametrized case IDs."""
     ssd_cases = {
         "test_single[0]": 240,
         "test_single[1]": 240,
@@ -3748,6 +3748,59 @@ def test_collapsed_split_restores_whole_file_duration_instead_of_dropping_shard(
     assert sorted(result["estimates"]) == [200.0, 1000.0]
     assert result["commands"][0]["split"] == {}
     assert not result["overBudget"]
+
+
+def test_indivisible_longest_test_still_allows_shard_reduction():
+    """When one indivisible timed file fixes the finish time past the budget,
+    the planner still cracks another splittable file to reduce shard count at
+    that same finish time."""
+    cmd = "pytest -v suite"
+    commands = [
+        {
+            "command": cmd,
+            "files": ["tests/a.py", "tests/b.py", "tests/c.py", "tests/d.py"],
+            "selected": [],
+        }
+    ]
+    timings = _with_tests(
+        _timings(cmd, {"a.py": 2000, "b.py": 1500, "c.py": 1200, "d.py": 1000}),
+        "b.py",
+        {"test_f1": 800, "test_f2": 600, "test_f3": 100},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 3
+    assert max(result["estimates"]) == 2000.0
+    assert sorted(result["estimates"]) == [1800.0, 1900.0, 2000.0]
+    assert "tests/b.py" in result["commands"][0]["split"]
+
+
+def test_collapsed_intermediate_function_split_still_cracks_function_cases():
+    """When cracking a file into functions collapses onto one shard, the planner
+    still explores cracking that file's parametrized functions into cases when
+    case splitting achieves a valid shard reduction."""
+    cmd = "pytest -v suite"
+    commands = [
+        {
+            "command": cmd,
+            "files": ["tests/a.py", "tests/b.py", "tests/c.py"],
+            "selected": [],
+        }
+    ]
+    timings = _with_tests(
+        _timings(cmd, {"a.py": 660, "b.py": 660, "c.py": 660}),
+        "a.py",
+        {"test_big[0]": 300, "test_big[1]": 300, "test_small": 60},
+    )
+    timings["setupMs"] = 60_000
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 2
+    assert sorted(result["estimates"]) == [960.0, 1020.0]
+    assert not result["overBudget"]
+    assert "tests/a.py" in result["commands"][0]["split"]
+    assert set(result["commands"][0]["split"]["tests/a.py"]["cases"]) == {
+        "tests/a.py::test_big[0]",
+        "tests/a.py::test_big[1]",
+    }
 
 
 def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):

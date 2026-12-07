@@ -1048,7 +1048,16 @@ def plan(
                 else max(1, math.ceil(total / reduce_budget))
             )
             over_budget = max(working.loads) > max_shard_seconds
-            trying_fewer = (not over_budget) and (working.count > min_possible)
+            if over_budget:
+                # When an indivisible test pins the finish time, cracking
+                # other files can still pack into fewer shards at the same wall.
+                trying_fewer = (
+                    working.long_test is not None
+                    and max(working.loads) > 0
+                    and working.count > math.ceil(total / max(working.loads))
+                )
+            else:
+                trying_fewer = working.count > min_possible
             even_share = total / max(working.count, 1)
             if (
                 not over_budget
@@ -1076,10 +1085,32 @@ def plan(
                 best = candidate
             if target.file not in candidate.planned[target.command_index]["split"]:
                 # Cracking this unit collapsed its file back onto one shard;
-                # block it so we do not re-crack the restored whole file.
+                # block this unit so we never re-crack the restored whole file.
                 blocked.add(
                     (target.command_index, target.file, target.kind, target.name)
                 )
+                # If a file's intermediate function split collapsed, keep
+                # exploring its crackable functions' cases on a multi-shard
+                # pack while leaving `best` protected by collapse-restore.
+                if target.kind == "file" and any(
+                    can_crack(child, blocked) for child in children
+                ):
+                    raw_count, raw_shard_of, raw_loads, raw_long_test = _pack_and_trim(
+                        next_units
+                    )
+                    if raw_count > 1 or max(raw_loads) > max_shard_seconds:
+                        working = _Candidate(
+                            units=next_units,
+                            count=raw_count,
+                            shard_of=raw_shard_of,
+                            loads=raw_loads,
+                            known_max_load=max(raw_loads),
+                            long_test=raw_long_test,
+                            planned=[],
+                            oversized=[],
+                            extra_file_shards=0,
+                            packed_bytes=0,
+                        )
                 continue
             working = candidate
 
