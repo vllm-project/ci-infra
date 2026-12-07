@@ -63,6 +63,8 @@ echo "Cache commit: ${VLLM_COMMIT}"
 
 cd "${VLLM_DIR}"
 
+CACHE_FROM_REF="${CACHE_FROM_REF:-${ECR_REGISTRY}/vllm-ci-test-cache:${VLLM_COMMIT}}"
+
 # Use the baked builder that was created in setup-buildx.sh
 echo "Using baked-vllm-builder (connected to buildkitd)..."
 docker buildx use baked-vllm-builder
@@ -72,17 +74,17 @@ echo "=== Resolved bake configuration ==="
 docker buildx bake \
   -f "${BAKE_CONFIG}" \
   -f "${OVERLAY_CONFIG}" \
-  --set "cache-warm.cache-from=type=registry,ref=${ECR_REGISTRY}/vllm-ci-test-cache:${VLLM_COMMIT},mode=max" \
+  --set "cache-warm.cache-from=type=registry,ref=${CACHE_FROM_REF},mode=max" \
   --print cache-warm || true
 
 # Run cache-warm build
 echo "=== Running cache-warm build ==="
 echo "This will populate /var/lib/buildkit with cached layers..."
-echo "Pulling cache from: ${ECR_REGISTRY}/vllm-ci-test-cache:${VLLM_COMMIT}"
+echo "Pulling cache from: ${CACHE_FROM_REF}"
 docker buildx bake \
   -f "${BAKE_CONFIG}" \
   -f "${OVERLAY_CONFIG}" \
-  --set "cache-warm.cache-from=type=registry,ref=${ECR_REGISTRY}/vllm-ci-test-cache:${VLLM_COMMIT},mode=max" \
+  --set "cache-warm.cache-from=type=registry,ref=${CACHE_FROM_REF},mode=max" \
   --progress plain cache-warm
 
 # Show cache status

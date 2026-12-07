@@ -102,7 +102,19 @@ steps:
         STACK_URL="https://s3.amazonaws.com/buildkite-aws-stack/v$${STACK_VERSION}/aws-stack.yml"
 
         # Extract AMI ID for us-east-1 x86_64 from CloudFormation template
-        SOURCE_AMI=$$(curl -s "$$STACK_URL" | yq -r '.Mappings.AWSRegion2AMI["us-east-1"].linuxamd64')
+        # CANARY_ARCH=arm64 (canary builds only) bakes the arm64 build AMI.
+        AMI_ARCH_KEY="linuxamd64"
+        if [[ -n "$${CANARY_ARCH:-}" ]]; then
+          if [[ -z "$${CANARY_STACK_VERSION:-}" ]]; then
+            echo "Error: CANARY_ARCH needs CANARY_STACK_VERSION (canary builds only)"
+            exit 1
+          fi
+          case "$$CANARY_ARCH" in
+            arm64) AMI_ARCH_KEY="linuxarm64" ;;
+            *) echo "Error: CANARY_ARCH must be arm64, got: '$$CANARY_ARCH'"; exit 1 ;;
+          esac
+        fi
+        SOURCE_AMI=$$(curl -s "$$STACK_URL" | yq -r ".Mappings.AWSRegion2AMI[\"us-east-1\"].$${AMI_ARCH_KEY}")
 
         if [[ -z "$$SOURCE_AMI" || ! "$$SOURCE_AMI" =~ ^ami-[a-fA-F0-9]+$$ ]]; then
           echo "Error: Failed to extract valid AMI from stack template"
@@ -188,9 +200,18 @@ steps:
 
         # The AMD image step uploads an artifact with the same filename. Scope the
         # query to the NVIDIA image step that published POSTMERGE_IMAGE.
+        CONFIG_STEP="image-build"
+        if [[ "$${CANARY_ARCH:-}" == "arm64" ]]; then
+          # Main does not build the arm64 CUDA image per commit; take the bake
+          # config from the arm64 image job of CANARY_BAKE_CONFIG_BUILD.
+          CI_BUILD_NUMBER="$${CANARY_BAKE_CONFIG_BUILD:?set CANARY_BAKE_CONFIG_BUILD for arm64}"
+          CI_BUILD_ID="$${CANARY_BAKE_CONFIG_BUILD_ID:?set CANARY_BAKE_CONFIG_BUILD_ID for arm64}"
+          CONFIG_FILE="bake-config-build-$$CI_BUILD_NUMBER.json"
+          CONFIG_STEP="arm64-image-build"
+        fi
         buildkite-agent artifact download "$$CONFIG_FILE" . \
           --build "$$CI_BUILD_ID" \
-          --step "image-build" || {
+          --step "$$CONFIG_STEP" || {
           echo "ERROR: Failed to download artifact $$CONFIG_FILE from build #$$CI_BUILD_NUMBER"
           echo "The CI build may not have published the bake config artifact."
           exit 1
@@ -229,6 +250,18 @@ steps:
         cp "$$CONFIG_FILE" ci-config/bake-config.json
         echo "✅ Prepared bake config at ci-config/bake-config.json"
 
+        CANARY_PACKER_VARS=()
+        if [[ -n "$${CANARY_STACK_VERSION:-}" ]]; then
+          if [[ -n "$${CANARY_MEASURE_SCRIPT:-}" ]]; then
+            CANARY_PACKER_VARS+=(-var "measure_script=$$CANARY_MEASURE_SCRIPT")
+          fi
+          if [[ "$${CANARY_ARCH:-}" == "arm64" ]]; then
+            CANARY_PACKER_VARS+=(-var "instance_type=$${CANARY_INSTANCE_TYPE:-r7g.16xlarge}"
+              -var "cache_warm_overlay=cache-warm-overlay-arm64.hcl"
+              -var "cache_from_ref=936637512419.dkr.ecr.us-east-1.amazonaws.com/vllm-ci-postmerge-cache:latest-arm64"
+              -var "ami_name_prefix=vllm-buildkite-stack-canary-linux-arm64-cpu-build")
+          fi
+        fi
         echo "--- :packer: Building AMI with exact CI configuration"
         packer init .
         packer build \
@@ -238,6 +271,7 @@ steps:
           -var "ecr_token=$$ECR_TOKEN" \
           -var "vllm_commit=$$VLLM_COMMIT" \
           -var "ami_name_prefix=$$AMI_NAME_PREFIX" \
+          "$${CANARY_PACKER_VARS[@]}" \
           buildkite-cpu-ami.pkr.hcl
 
         echo "--- :aws: Extracting AMI ID"

@@ -44,6 +44,30 @@ variable "vllm_commit" {
   description = "vLLM commit SHA for cache warming"
 }
 
+variable "instance_type" {
+  type        = string
+  default     = "r6in.large"
+  description = "Packer build instance type. Use a Graviton type (r7g.*) with an arm64 source_ami."
+}
+
+variable "cache_warm_overlay" {
+  type        = string
+  default     = "cache-warm-overlay.hcl"
+  description = "Bake overlay that defines the cache-warm target (cache-warm-overlay-arm64.hcl for arm64)."
+}
+
+variable "cache_from_ref" {
+  type        = string
+  default     = ""
+  description = "Registry cache ref to warm from. Empty means vllm-ci-test-cache:<vllm_commit>."
+}
+
+variable "measure_script" {
+  type        = string
+  default     = ""
+  description = "Canary only: a script under scripts/ to run after warming, e.g. to time checkouts. Empty skips it."
+}
+
 variable "ami_name_prefix" {
   type        = string
   default     = "vllm-buildkite-stack-linux-cpu-build"
@@ -51,9 +75,9 @@ variable "ami_name_prefix" {
 }
 
 locals {
-  timestamp         = regex_replace(timestamp(), "[- TZ:]", "")
-  deprecate_hours   = var.deprecate_days * 24
-  deprecate_at      = timeadd(timestamp(), "${local.deprecate_hours}h")
+  timestamp       = regex_replace(timestamp(), "[- TZ:]", "")
+  deprecate_hours = var.deprecate_days * 24
+  deprecate_at    = timeadd(timestamp(), "${local.deprecate_hours}h")
 }
 
 source "amazon-ebs" "cpu_build_box" {
@@ -64,7 +88,7 @@ source "amazon-ebs" "cpu_build_box" {
   deprecate_at = local.deprecate_at
 
   # Network-optimized instance for fast image pulls during AMI build
-  instance_type = "r6in.large"
+  instance_type = var.instance_type
 
   launch_block_device_mappings {
     delete_on_termination = true
@@ -120,7 +144,7 @@ build {
   # Upload cache-warm overlay
   provisioner "file" {
     destination = "/tmp/cache-warm-overlay.hcl"
-    source      = "cache-warm-overlay.hcl"
+    source      = var.cache_warm_overlay
   }
 
   # Upload vLLM repo (cloned by pipeline) for cache warming
@@ -142,10 +166,24 @@ build {
   provisioner "shell" {
     environment_vars = [
       "ECR_TOKEN=${var.ecr_token}",
-      "VLLM_COMMIT=${var.vllm_commit}"
+      "VLLM_COMMIT=${var.vllm_commit}",
+      "CACHE_FROM_REF=${var.cache_from_ref}"
     ]
     inline = [
-      "sudo -u buildkite-agent -i ECR_TOKEN=\"$ECR_TOKEN\" VLLM_COMMIT=\"$VLLM_COMMIT\" bash /tmp/scripts/warm-cache.sh"
+      "sudo -u buildkite-agent -i ECR_TOKEN=\"$ECR_TOKEN\" VLLM_COMMIT=\"$VLLM_COMMIT\" CACHE_FROM_REF=\"$CACHE_FROM_REF\" bash /tmp/scripts/warm-cache.sh"
+    ]
+  }
+
+  # Seed the agent's git mirror so checkouts fetch only the day's changes.
+  provisioner "shell" {
+    script = "scripts/seed-git-mirror.sh"
+  }
+
+  # Canary measurements only (empty in production builds).
+  provisioner "shell" {
+    environment_vars = ["ECR_TOKEN=${var.ecr_token}", "CACHE_FROM_REF=${var.cache_from_ref}"]
+    inline = var.measure_script == "" ? ["echo 'No canary measurement'"] : [
+      "sudo -u buildkite-agent -i ECR_TOKEN=\"$ECR_TOKEN\" CACHE_FROM_REF=\"$CACHE_FROM_REF\" bash /tmp/scripts/${var.measure_script}"
     ]
   }
 
