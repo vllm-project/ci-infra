@@ -261,6 +261,23 @@ class ShardPlugin:
         self.planned = None  # tests kept here after collection; None if unknown
         self.collection_failed = False
         self.ran = set()  # the tests pytest reported on here
+        self._node_target_paths = None
+
+    def _is_node_selected(self, module_path, config):
+        """Whether `module_path` is targeted by a positional `file::node`
+        argument (ignoring `--deselect` and other options, which pytest keeps
+        out of `config.args`)."""
+        if self._node_target_paths is None:
+            base = str(config.invocation_params.dir)
+            targets = set()
+            for arg in getattr(config, "args", ()):
+                text = str(arg)
+                if "::" in text:
+                    path_part = text.split("::", 1)[0]
+                    if path_part:
+                        targets.add(os.path.realpath(os.path.join(base, path_part)))
+            self._node_target_paths = targets
+        return os.path.realpath(str(module_path)) in self._node_target_paths
 
     def _ignore_owners(self, collection_path, config):
         """Return (relative_path, owning_shards) if this file belongs solely to
@@ -300,8 +317,9 @@ class ShardPlugin:
     def pytest_pycollect_makemodule(self, module_path, parent):
         """Pytest skips pytest_ignore_collect for explicitly named file args
         (`pytest a.py b.py`); return an empty collector so non-owning shards
-        never import the file there either (unless a `::` node ID is passed)."""
-        if any("::" in str(arg) for arg in parent.config.invocation_params.args):
+        never import the file there either, except when this specific module
+        is targeted by a positional `file::node` selection."""
+        if self._is_node_selected(module_path, parent.config):
             return None
         skipped = self._ignore_owners(module_path, parent.config)
         if skipped is not None:

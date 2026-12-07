@@ -810,29 +810,38 @@ def plan(
             pack({"shards": shard_count, "commands": envelope_cmds, "key": step_key})
         )
 
-    def evaluate(units: List[_Unit]) -> _Candidate:
-        total = sum(u.seconds for u in units)
-        most = min(max_number_of_shards, len(units))
+    # Start with whole files (file-first fast path). Keep a lookup back to each
+    # whole-file unit so evaluate() can restore a file's original duration
+    # whenever a cracked split collapses back onto a single shard.
+    initial_units: List[_Unit] = []
+    for (index, file), key in keys.items():
+        seconds = seconds_of[(index, file)]
+        by_fn = file_functions.get((index, file))
+        total_cases = sum(len(cases) for cases in by_fn.values()) if by_fn else 0
+        if exact[(index, file)] and total_cases == 1:
+            only_fn = next(iter(by_fn))
+            whole_name = by_fn[only_fn][0][0]
+        elif exact[(index, file)] and total_cases == 0:
+            whole_name = file
+        else:
+            whole_name = None
+        initial_units.append(_Unit(index, file, "file", file, seconds, whole_name))
+    file_unit_of: Dict[Tuple[int, str], _Unit] = {
+        (u.command_index, u.file): u for u in initial_units
+    }
+
+    def _pack_and_trim(
+        cur_units: List[_Unit],
+    ) -> Tuple[int, List[int], List[float], Optional[Dict]]:
+        total = sum(u.seconds for u in cur_units)
+        most = min(max_number_of_shards, len(cur_units))
         if max_shard_seconds <= 0:
             count = most
         else:
             count = min(max(1, math.ceil(total / max_shard_seconds)), most)
 
-        def known_max(shard_of_cur: List[int], loads_cur: List[float]) -> float:
-            unknown_shards = {
-                shard
-                for unit, shard in zip(units, shard_of_cur)
-                if keys[(unit.command_index, unit.file)] is None
-            }
-            known_loads = [
-                load
-                for shard, load in enumerate(loads_cur)
-                if shard not in unknown_shards
-            ]
-            return max(known_loads) if known_loads else max(loads_cur)
-
         shard_of, loads = _pack_units(
-            units, count, max_shard_seconds, fan_out_caps_for(units, count)
+            cur_units, count, max_shard_seconds, fan_out_caps_for(cur_units, count)
         )
         # Keep adding shards while over budget; when every file is timed, stop
         # once no over-budget shard holds multiple units (adding shards cannot
@@ -847,7 +856,7 @@ def plan(
                     break
             count += 1
             shard_of, loads = _pack_units(
-                units, count, max_shard_seconds, fan_out_caps_for(units, count)
+                cur_units, count, max_shard_seconds, fan_out_caps_for(cur_units, count)
             )
 
         # One timed test over the budget sets the step's time whatever the
@@ -855,38 +864,84 @@ def plan(
         # would cost. A shard of several commands keeps to the budget, as
         # packing does: it pays pytest's startup per command, which main's
         # timings leave out.
-        longest = max(range(len(units)), key=lambda u: units[u].seconds)
+        longest = max(range(len(cur_units)), key=lambda u: cur_units[u].seconds)
         long_test = None
         # A guessed file could outgrow the space left by tighter packing.
         if (
-            units[longest].whole_name
-            and units[longest].seconds > max_shard_seconds
+            cur_units[longest].whole_name
+            and cur_units[longest].seconds > max_shard_seconds
             and not unknown_files
             and not filtered_unknown_files
         ):
             long_test = {
-                "name": units[longest].whole_name,
-                "seconds": units[longest].seconds,
+                "name": cur_units[longest].whole_name,
+                "seconds": cur_units[longest].seconds,
             }
             slowest = max(loads)
             for fewer in range(1, count):
                 fewer_shard_of, fewer_loads = _pack_units(
-                    units, fewer, max_shard_seconds, fan_out_caps_for(units, fewer)
+                    cur_units,
+                    fewer,
+                    max_shard_seconds,
+                    fan_out_caps_for(cur_units, fewer),
                 )
-                mixed = _mixed_within(units, fewer_shard_of, fewer_loads, max_shard_seconds)
+                mixed = _mixed_within(
+                    cur_units, fewer_shard_of, fewer_loads, max_shard_seconds
+                )
                 if max(fewer_loads) <= slowest and mixed:
                     count, shard_of, loads = fewer, fewer_shard_of, fewer_loads
                     break
+        return count, shard_of, loads, long_test
 
-        planned, oversized, extra_file_shards = _serialize_commands(
-            units, shard_of, len(commands)
-        )
-        packed_bytes = packed_plan_size(planned, count, loads)
+    def evaluate(units: List[_Unit]) -> _Candidate:
+        cur_units = list(units)
+        while True:
+            count, shard_of, loads, long_test = _pack_and_trim(cur_units)
+            # If every child of a cracked file landed on one shard, the file
+            # still runs whole. Restore its whole-file estimate and repack so a
+            # collapsed split can never win using an understated per-test sum.
+            split_shards: Dict[Tuple[int, str], Set[int]] = {}
+            for unit, shard in zip(cur_units, shard_of):
+                if unit.kind != "file":
+                    split_shards.setdefault(
+                        (unit.command_index, unit.file), set()
+                    ).add(shard)
+            collapsed = {
+                fkey
+                for fkey, shards_used in split_shards.items()
+                if len(shards_used) == 1
+            }
+            if not collapsed:
+                break
+            restored: List[_Unit] = []
+            seen_collapsed: Set[Tuple[int, str]] = set()
+            for unit in cur_units:
+                fkey = (unit.command_index, unit.file)
+                if unit.kind != "file" and fkey in collapsed:
+                    if fkey not in seen_collapsed:
+                        restored.append(file_unit_of[fkey])
+                        seen_collapsed.add(fkey)
+                else:
+                    restored.append(unit)
+            cur_units = restored
+
+        unknown_shards = {
+            shard
+            for unit, shard in zip(cur_units, shard_of)
+            if keys[(unit.command_index, unit.file)] is None
+        }
+        known_loads = [
+            load for shard, load in enumerate(loads) if shard not in unknown_shards
+        ]
         # Track the slowest shard composed solely of timed units, so a guessed
         # unknown file never masks a timed oversized file that still needs cracking.
-        known_max_load = known_max(shard_of, loads)
+        known_max_load = max(known_loads) if known_loads else max(loads)
+        planned, oversized, extra_file_shards = _serialize_commands(
+            cur_units, shard_of, len(commands)
+        )
+        packed_bytes = packed_plan_size(planned, count, loads)
         return _Candidate(
-            units=units,
+            units=cur_units,
             count=count,
             shard_of=shard_of,
             loads=loads,
@@ -978,21 +1033,6 @@ def plan(
             key=lambda i: (units[i].seconds, units[i].file, units[i].name),
         )
 
-    # Start with whole files (file-first fast path).
-    initial_units: List[_Unit] = []
-    for (index, file), key in keys.items():
-        seconds = seconds_of[(index, file)]
-        by_fn = file_functions.get((index, file))
-        total_cases = sum(len(cases) for cases in by_fn.values()) if by_fn else 0
-        if exact[(index, file)] and total_cases == 1:
-            only_fn = next(iter(by_fn))
-            whole_name = by_fn[only_fn][0][0]
-        elif exact[(index, file)] and total_cases == 0:
-            whole_name = file
-        else:
-            whole_name = None
-        initial_units.append(_Unit(index, file, "file", file, seconds, whole_name))
-
     best = evaluate(initial_units)
     working = best
     blocked: Set[Tuple[int, str, str, str]] = set()
@@ -1032,9 +1072,16 @@ def plan(
                     (target.command_index, target.file, target.kind, target.name)
                 )
                 continue
-            working = candidate
             if is_better(candidate, best):
                 best = candidate
+            if target.file not in candidate.planned[target.command_index]["split"]:
+                # Cracking this unit collapsed its file back onto one shard;
+                # block it so we do not re-crack the restored whole file.
+                blocked.add(
+                    (target.command_index, target.file, target.kind, target.name)
+                )
+                continue
+            working = candidate
 
     units = best.units
     count = best.count

@@ -3730,9 +3730,30 @@ def test_plan_step_size_guard_checks_complete_env_payload_including_whole_files(
     assert "over the 100-byte limit" in fallback_text
 
 
+def test_collapsed_split_restores_whole_file_duration_instead_of_dropping_shard():
+    """When per-test p80 sums understate a file's own duration and cracking
+    collapses all children onto one shard, the planner restores the whole-file
+    duration and repacks rather than dropping a shard on the understated sum."""
+    cmd = "pytest -v suite"
+    commands = [
+        {"command": cmd, "files": ["tests/a.py", "tests/b.py"], "selected": []}
+    ]
+    timings = _with_tests(
+        _timings(cmd, {"a.py": 1000, "b.py": 200}),
+        "a.py",
+        {f"test_{i}": 50 for i in range(10)},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 2
+    assert sorted(result["estimates"]) == [200.0, 1000.0]
+    assert result["commands"][0]["split"] == {}
+    assert not result["overBudget"]
+
+
 def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
     """A split file owned only by shards [0, 1] of a 3-shard step is never
-    imported by shard 2, both for directory discovery and explicit file args."""
+    imported by shard 2, including with explicit file args, `--deselect`, or
+    a positional `::` selection on an unrelated file."""
     import_log = tmp_path / "imports.log"
     _project(
         tmp_path,
@@ -3744,10 +3765,54 @@ def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
                 "def test_a(): pass\n"
                 "def test_b(): pass\n"
             ),
-            "pkg/test_other.py": "def test_c(): pass\n",
+            "pkg/test_other.py": "def test_c(): pass\ndef test_skip(): pass\n",
         },
     )
-    for command in ("pytest -v pkg", "pytest -v pkg/test_split.py pkg/test_other.py"):
+    cases = [
+        (
+            "pytest -v pkg",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_other.py::test_skip",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+        (
+            "pytest -v pkg/test_split.py pkg/test_other.py",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_other.py::test_skip",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+        (
+            "pytest -v pkg/test_split.py pkg/test_other.py --deselect=tests/pkg/test_other.py::test_skip",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+        (
+            "pytest -v pkg/test_split.py pkg/test_other.py --deselect tests/pkg/test_other.py::test_skip",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+        (
+            "pytest -v pkg/test_split.py pkg/test_other.py::test_c",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+    ]
+    for command, expected in cases:
         if import_log.exists():
             import_log.unlink()
         planned = {
@@ -3772,13 +3837,43 @@ def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
             run = _run(tmp_path, command, plan, shard)
             assert run.returncode == 0, run.stdout + run.stderr
             actual.extend(_ran(run.stdout))
-        assert sorted(actual) == [
-            "pkg/test_other.py::test_c",
-            "pkg/test_split.py::test_a",
-            "pkg/test_split.py::test_b",
-        ]
+        assert sorted(actual) == expected, command
         imported_by = import_log.read_text().splitlines()
-        assert sorted(imported_by) == ["0", "1"]
+        assert sorted(imported_by) == ["0", "1"], command
+
+    # A positional `::` targeting the split file itself must still exit 0 on
+    # non-owning shard 2 rather than failing with "not found".
+    node_cmd = "pytest -v pkg/test_split.py::test_a pkg/test_other.py::test_c"
+    node_plan = {
+        "shards": 3,
+        "commands": [
+            {
+                "args": shlex.split(node_cmd)[1:],
+                "prefix": "tests/",
+                "label": "Command (1/1)",
+                "files": {"tests/pkg/test_other.py": 2},
+                "split": {
+                    "tests/pkg/test_split.py": {
+                        "shards": [0, 1],
+                        "functions": {
+                            "tests/pkg/test_split.py::test_a": 0,
+                            "tests/pkg/test_split.py::test_b": 1,
+                        },
+                    }
+                },
+                "position": 0,
+            }
+        ],
+    }
+    node_actual = []
+    for shard in range(3):
+        run = _run(tmp_path, node_cmd, node_plan, shard)
+        assert run.returncode == 0, run.stdout + run.stderr
+        node_actual.extend(_ran(run.stdout))
+    assert sorted(node_actual) == [
+        "pkg/test_other.py::test_c",
+        "pkg/test_split.py::test_a",
+    ]
 
 
 def test_plugin_spreads_unseen_cases_of_case_split_function_across_its_shards(
@@ -3972,12 +4067,15 @@ def test_plan_fuzz_invariants_across_1000_random_steps():
                         )
                         tests.append({"nodeid": nodeid, "observedMs": ms})
                         total_ms += ms
+                # Independent file and per-test percentiles: file observedMs can
+                # be either higher or lower than the sum of per-test estimates.
+                file_ms = max(5_000, int(total_ms * rng.uniform(0.5, 2.0)))
                 entry = {
                     "command": cmd,
                     "file": f,
-                    "observedMs": total_ms,
+                    "observedMs": file_ms,
                 }
-                if total_ms > rs.TESTS_OVER_SECONDS * 1000:
+                if file_ms > rs.TESTS_OVER_SECONDS * 1000:
                     entry["tests"] = tests
                 timing_files.append(entry)
         timings = {"buildNumber": 1, "setupMs": setup_ms, "files": timing_files}
@@ -4007,8 +4105,38 @@ def test_plan_fuzz_invariants_across_1000_random_steps():
                     assert s in split["shards"]
                 for s in split.get("cases", {}).values():
                     assert s in split["shards"]
+        # When no file ended up split, every shard's estimate must match the
+        # whole-file durations (never an understated per-test sum from a collapse).
+        if all(not c["split"] for c in result["commands"]):
+            import statistics
+
+            file_ms_map = {
+                (f["command"], f["file"]): f["observedMs"] / 1000 for f in timing_files
+            }
+            exact_unknown = max(
+                rs.MIN_UNKNOWN_FILE_SECONDS,
+                statistics.median(file_ms_map.values()),
+            )
+            expected_loads = [0.0] * result["shards"]
+            for cmd, planned in zip(commands, result["commands"]):
+                for f, s in planned["files"].items():
+                    expected_loads[s] += file_ms_map.get(
+                        (cmd["command"], f), exact_unknown
+                    )
+            assert [round(x, 1) for x in expected_loads] == result["estimates"]
         if any(c["split"] for c in result["commands"]):
-            assert len(rs.pack(result["commands"])) <= rs.MAX_PACKED_PLAN_BYTES
+            assert (
+                len(
+                    rs.pack(
+                        {
+                            "shards": result["shards"],
+                            "commands": result["commands"],
+                            "key": "",
+                        }
+                    )
+                )
+                <= rs.MAX_PACKED_PLAN_BYTES
+            )
         # When whole files already fit within budget, cracking must never add
         # shards or make the slowest shard worse.
         if not base["overBudget"]:
