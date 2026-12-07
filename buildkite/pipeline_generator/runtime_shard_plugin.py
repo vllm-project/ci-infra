@@ -217,7 +217,17 @@ def _stop_inventory_process(process):
 class ShardPlugin:
     def __init__(self, command, shard, shards, step_key=None):
         self.files = command["files"]  # file from rootdir -> its shard
-        self.split = command["split"]  # file -> {"shards", "assign"}
+        self.split = command["split"]  # file -> {"shards", "functions"?, "cases"?}
+        self._case_fn_shards = {}
+        for split_file, split_info in self.split.items():
+            cases = split_info.get("cases")
+            if cases:
+                by_fn = {}
+                for nodeid, target_shard in cases.items():
+                    by_fn.setdefault(nodeid.split("[")[0], set()).add(target_shard)
+                self._case_fn_shards[split_file] = {
+                    fn: sorted(fn_shards) for fn, fn_shards in by_fn.items()
+                }
         self.prefix = command["prefix"]
         self.label = command["label"]
         self.fallback = command.get("fallback", 0)
@@ -260,16 +270,32 @@ class ShardPlugin:
         """The shard of one collected test."""
         if file in self.split:
             split = self.split[file]
-            part = split["assign"].get(item.nodeid)
-            if part is None:  # a test main hasn't timed: its function's part
-                function = item.nodeid.split("[")[0]
-                for nodeid, known in split["assign"].items():
-                    if nodeid.split("[")[0] == function:
-                        part = known
-                        break
-            if part is None:  # a new function: a part by its name, cases together
-                part = zlib.crc32(function.encode()) % len(split["shards"])
-            return split["shards"][str(part)]
+            if "assign" in split:
+                # Legacy part-based plan format.
+                part = split["assign"].get(item.nodeid)
+                if part is None:
+                    function = item.nodeid.split("[")[0]
+                    for nodeid, known in split["assign"].items():
+                        if nodeid.split("[")[0] == function:
+                            part = known
+                            break
+                if part is None:
+                    part = zlib.crc32(function.encode()) % len(split["shards"])
+                return split["shards"][str(part)]
+            cases = split.get("cases")
+            if cases and item.nodeid in cases:
+                return cases[item.nodeid]
+            function = item.nodeid.split("[")[0]
+            functions = split.get("functions")
+            if functions and function in functions:
+                return functions[function]
+            # Unseen test in a PR: spread new cases of a case-split function
+            # across that function's shards; keep a new function's cases together.
+            fn_shards = self._case_fn_shards.get(file, {}).get(function)
+            if fn_shards:
+                return fn_shards[zlib.crc32(item.nodeid.encode()) % len(fn_shards)]
+            file_shards = split["shards"]
+            return file_shards[zlib.crc32(function.encode()) % len(file_shards)]
         if file in self.files:
             return self.files[file]
         if file not in self.unplanned:
