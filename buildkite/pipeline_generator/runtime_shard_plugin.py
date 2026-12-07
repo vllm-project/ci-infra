@@ -214,6 +214,14 @@ def _stop_inventory_process(process):
             stream.close()
 
 
+class _SkippedFile(pytest.File):
+    """Empty collector so explicitly named test files planned for other shards
+    are never imported on non-owning shards."""
+
+    def collect(self):
+        return []
+
+
 class ShardPlugin:
     def __init__(self, command, shard, shards, step_key=None):
         self.files = command["files"]  # file from rootdir -> its shard
@@ -254,16 +262,54 @@ class ShardPlugin:
         self.collection_failed = False
         self.ran = set()  # the tests pytest reported on here
 
-    def pytest_ignore_collect(self, collection_path, config):
-        """A file planned whole for another shard isn't even imported. The
-        inventory uses an isolated pytest, so the live shard does not import
-        other shards' files to build that list."""
+    def _ignore_owners(self, collection_path, config):
+        """Return (relative_path, owning_shards) if this file belongs solely to
+        other shards, or None if this shard may collect from it."""
         relative = os.path.relpath(str(collection_path), str(config.rootpath))
-        shard = self.files.get(relative.replace(os.sep, "/"))
+        key = relative.replace(os.sep, "/")
+        shard = self.files.get(key)
         if shard is not None and shard != self.shard:
+            return relative, [shard]
+        split = self.split.get(key)
+        if split is not None:
+            split_shards = split["shards"]
+            owners = (
+                split_shards.values()
+                if isinstance(split_shards, dict)
+                else split_shards
+            )
+            if self.shard not in owners:
+                return relative, sorted(set(owners))
+        return None
+
+    def pytest_ignore_collect(self, collection_path, config):
+        """A file planned whole for another shard, or split across shards that
+        do not include this shard, isn't even imported. The inventory uses an
+        isolated pytest, so the live shard does not import other shards' files
+        to build that list."""
+        skipped = self._ignore_owners(collection_path, config)
+        if skipped is not None:
+            relative, owners = skipped
             self.dropped += 1
-            self.elsewhere_files.setdefault(shard, set()).add(relative)
+            for owner in owners:
+                self.elsewhere_files.setdefault(owner, set()).add(relative)
             return True
+        return None
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_pycollect_makemodule(self, module_path, parent):
+        """Pytest skips pytest_ignore_collect for explicitly named file args
+        (`pytest a.py b.py`); return an empty collector so non-owning shards
+        never import the file there either (unless a `::` node ID is passed)."""
+        if any("::" in str(arg) for arg in parent.config.invocation_params.args):
+            return None
+        skipped = self._ignore_owners(module_path, parent.config)
+        if skipped is not None:
+            relative, owners = skipped
+            self.dropped += 1
+            for owner in owners:
+                self.elsewhere_files.setdefault(owner, set()).add(relative)
+            return _SkippedFile.from_parent(parent, path=module_path)
         return None
 
     def _owner(self, item, file):

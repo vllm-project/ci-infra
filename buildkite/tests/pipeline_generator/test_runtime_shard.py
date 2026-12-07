@@ -1808,7 +1808,7 @@ def test_a_shard_opens_a_log_group_per_file(tmp_path):
     assert run.returncode == 0, run.stdout
     assert (
         "runtime-shard: shard 1/2 runs none of this command's tests; "
-        "they run in shard 2 (1 test)"
+        "they run in shard 2 (1 file)"
     ) in run.stdout
     assert _run(tmp_path, two, plan, 1).returncode == 0
     # But a command that selects nothing at all still fails, as it would alone.
@@ -3644,16 +3644,141 @@ def test_plan_skips_oversized_plan_crack_and_continues_with_smaller_file(monkeyp
             small_cases,
         )
     )
-    # Trial 2-shard pack puts huge.py (660s) + small.py (620s) on the slowest
-    # shard: huge.py is tried first, blocked by the cap, then small.py cracks
-    # cleanly into 2 shards [990, 970].
-    monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", 350)
+    # Cap sits between the complete env size of splitting small.py (~350B) and
+    # cracking huge.py's 100 cases (~1100B): huge.py is blocked, small.py cracks.
+    monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", 500)
     result = rs.plan(_commands(TESTS[0], ["other.py", "huge.py", "small.py"]), timings)
     assert result["shards"] == 2
     assert result["estimates"] == [990.0, 970.0]
     assert "tests/huge.py" in result["commands"][0]["files"]
     assert "tests/small.py" in result["commands"][0]["split"]
-    assert len(rs.pack(result["commands"])) <= 350
+
+
+def test_plan_cracks_known_oversized_functions_past_untimed_file():
+    """An untimed (guessed) file sitting alone on the slowest shard must not
+    stop two-stage cracking of known oversized functions in another file."""
+    cases = {
+        **{f"test_a[{i}]": 600 for i in range(3)},
+        **{f"test_b[{i}]": 600 for i in range(3)},
+    }
+    timings = _timed(_with_tests(_timings(TESTS[0], {"big.py": 3600}), "big.py", cases))
+    result = rs.plan(_commands(TESTS[0], ["big.py", "new.py"]), timings)
+    assert result["unknownFiles"] == ["tests/new.py"]
+    assert result["shards"] == 7
+    assert sorted(result["estimates"]) == [600.0] * 6 + [3600.0]
+
+
+def test_plan_step_size_guard_checks_complete_env_payload_including_whole_files(
+    tmp_path, monkeypatch
+):
+    """The 96 KiB cap measures the complete RUNTIME_SHARD_PLAN env value
+    (including args, metadata, and outer envelope) and also catches whole-file
+    multi-shard plans by falling back cleanly to one job."""
+    _project(
+        tmp_path,
+        {
+            "test_a.py": "def test_1(): pass\ndef test_2(): pass\n",
+            "test_b.py": "def test_1(): pass\n",
+        },
+    )
+    command = "pytest -v -s test_a.py test_b.py"
+    timings = _timed(
+        _with_tests(
+            _timings(command, {"test_a.py": 1500, "test_b.py": 200}),
+            "test_a.py",
+            {"test_1": 750, "test_2": 750},
+        )
+    )
+    monkeypatch.setattr(rs, "fetch_timings", lambda key, queue: timings)
+    # First measure the exact full env value of the split plan.
+    full_res, _ = rs.plan_step(
+        "step-key", [command], "/vllm-workspace/tests", str(tmp_path), AgentQueue.H200
+    )
+    assert full_res["shards"] == 2
+    full_env = {
+        "shards": full_res["shards"],
+        "commands": full_res["commands"],
+        "key": "step-key",
+    }
+    split_env_bytes = len(rs.pack(full_env))
+
+    # Set the cap 1 byte below the complete env value: even though pack(planned)
+    # alone is smaller, the guard must reject splitting AND keep the emitted env
+    # strictly within the cap (here falling back to 1 job).
+    monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", split_env_bytes - 1)
+    capped_res, summary_text = rs.plan_step(
+        "step-key", [command], "/vllm-workspace/tests", str(tmp_path), AgentQueue.H200
+    )
+    if capped_res is not None and capped_res["shards"] >= 2:
+        emitted = {
+            "shards": capped_res["shards"],
+            "commands": capped_res["commands"],
+            "key": "step-key",
+        }
+        assert len(rs.pack(emitted)) <= split_env_bytes - 1
+    else:
+        assert capped_res is None or capped_res["shards"] == 1
+
+    # Whole-file multi-shard plan exceeding the cap falls back to None (1 job).
+    whole_timings = _timed(_timings(command, {"test_a.py": 900, "test_b.py": 900}))
+    monkeypatch.setattr(rs, "fetch_timings", lambda key, queue: whole_timings)
+    monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", 100)
+    fallback_res, fallback_text = rs.plan_step(
+        "step-key", [command], "/vllm-workspace/tests", str(tmp_path), AgentQueue.H200
+    )
+    assert fallback_res is None
+    assert "over the 100-byte limit" in fallback_text
+
+
+def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
+    """A split file owned only by shards [0, 1] of a 3-shard step is never
+    imported by shard 2, both for directory discovery and explicit file args."""
+    import_log = tmp_path / "imports.log"
+    _project(
+        tmp_path,
+        {
+            "pkg/test_split.py": (
+                "import os\n"
+                f"with open({str(import_log)!r}, 'a') as _f:\n"
+                "    _f.write(os.environ.get('BUILDKITE_PARALLEL_JOB', 'none') + '\\n')\n"
+                "def test_a(): pass\n"
+                "def test_b(): pass\n"
+            ),
+            "pkg/test_other.py": "def test_c(): pass\n",
+        },
+    )
+    for command in ("pytest -v pkg", "pytest -v pkg/test_split.py pkg/test_other.py"):
+        if import_log.exists():
+            import_log.unlink()
+        planned = {
+            "args": shlex.split(command)[1:],
+            "prefix": "tests/",
+            "label": "Command (1/1)",
+            "files": {"tests/pkg/test_other.py": 2},
+            "split": {
+                "tests/pkg/test_split.py": {
+                    "shards": [0, 1],
+                    "functions": {
+                        "tests/pkg/test_split.py::test_a": 0,
+                        "tests/pkg/test_split.py::test_b": 1,
+                    },
+                }
+            },
+            "position": 0,
+        }
+        plan = {"shards": 3, "commands": [planned]}
+        actual = []
+        for shard in range(3):
+            run = _run(tmp_path, command, plan, shard)
+            assert run.returncode == 0, run.stdout + run.stderr
+            actual.extend(_ran(run.stdout))
+        assert sorted(actual) == [
+            "pkg/test_other.py::test_c",
+            "pkg/test_split.py::test_a",
+            "pkg/test_split.py::test_b",
+        ]
+        imported_by = import_log.read_text().splitlines()
+        assert sorted(imported_by) == ["0", "1"]
 
 
 def test_plugin_spreads_unseen_cases_of_case_split_function_across_its_shards(
@@ -3750,8 +3875,8 @@ def test_plugin_routes_new_case_of_intact_function_to_that_functions_shard(
 
 def test_plugin_supports_legacy_part_based_split_format(tmp_path):
     """Legacy `{"shards": {"0": 0, "1": 1}, "assign": {...}}` plans still route
-    exact cases, unseen parametrized siblings, and new functions through
-    ShardPlugin and rs.owners()."""
+    exact cases (including a function spanning multiple parts), unseen siblings,
+    and new functions through ShardPlugin and rs.owners()."""
     _project(
         tmp_path,
         {
@@ -3759,6 +3884,8 @@ def test_plugin_supports_legacy_part_based_split_format(tmp_path):
                 "import pytest\n"
                 "@pytest.mark.parametrize('i', range(4))\n"
                 "def test_p(i): pass\n"
+                "@pytest.mark.parametrize('j', range(2))\n"
+                "def test_q(j): pass\n"
                 "def test_b(): pass\n"
                 "def test_new(): pass\n"
             )
@@ -3774,7 +3901,11 @@ def test_plugin_supports_legacy_part_based_split_format(tmp_path):
             "tests/test_legacy.py": {
                 "shards": {"0": 0, "1": 1},
                 "assign": {
+                    # test_p spans both parts: exact lookup must route [0]->0 and [1]->1.
                     "tests/test_legacy.py::test_p[0]": 0,
+                    "tests/test_legacy.py::test_p[1]": 1,
+                    # test_q[0] is on part 1: unseen test_q[1] must inherit part 1.
+                    "tests/test_legacy.py::test_q[0]": 1,
                     "tests/test_legacy.py::test_b": 1,
                 },
             }
@@ -3798,10 +3929,13 @@ def test_plugin_supports_legacy_part_based_split_format(tmp_path):
         "test_legacy.py::test_p[1]",
         "test_legacy.py::test_p[2]",
         "test_legacy.py::test_p[3]",
+        "test_legacy.py::test_q[0]",
+        "test_legacy.py::test_q[1]",
     ]
-    # test_p[0] and unseen siblings test_p[1..3] all land on shard 0; test_b on 1.
-    for i in range(4):
-        assert f"test_legacy.py::test_p[{i}]" in by_shard[0]
+    assert "test_legacy.py::test_p[0]" in by_shard[0]
+    assert "test_legacy.py::test_p[1]" in by_shard[1]
+    assert "test_legacy.py::test_q[0]" in by_shard[1]
+    assert "test_legacy.py::test_q[1]" in by_shard[1]
     assert "test_legacy.py::test_b" in by_shard[1]
 
 

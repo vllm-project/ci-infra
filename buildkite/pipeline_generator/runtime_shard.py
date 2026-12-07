@@ -577,6 +577,10 @@ def plan(
     timings: Optional[Dict],
     max_shard_seconds: float = MAX_SHARD_SECONDS,
     max_number_of_shards: int = MAX_NUMBER_OF_SHARDS,
+    step_key: str = "",
+    prefix: str = "",
+    setup_count: int = 0,
+    total_commands: Optional[int] = None,
 ) -> Optional[Dict]:
     """Assign one step's test files to shards.
 
@@ -766,6 +770,46 @@ def plan(
                 caps[fkey] = count
         return caps
 
+    # Pre-parse command args for measuring the complete serialized env payload.
+    command_args: List[List[str]] = []
+    for entry in commands:
+        try:
+            _, words = env_and_words(entry["command"])
+            command_args.append(words[1:])
+        except ValueError:  # unit tests may pass synthetic non-shell labels
+            command_args.append([])
+    total_cmd_count = (
+        len(commands) + setup_count if total_commands is None else total_commands
+    )
+
+    def packed_plan_size(
+        planned_cmds: List[Dict], shard_count: int, shard_loads: List[float]
+    ) -> int:
+        """Exact compressed byte size of RUNTIME_SHARD_PLAN, including args,
+        metadata, fallback owner, and outer plan envelope."""
+        envelope_cmds = []
+        for idx, planned_cmd in enumerate(planned_cmds):
+            runs = owners(planned_cmd)
+            fallback = (
+                min(runs, key=shard_loads.__getitem__)
+                if runs and shard_loads
+                else 0
+            )
+            position = setup_count + idx
+            envelope_cmds.append(
+                {
+                    **planned_cmd,
+                    "args": command_args[idx],
+                    "prefix": prefix,
+                    "label": f"Command ({position + 1}/{total_cmd_count})",
+                    "position": position,
+                    "fallback": fallback,
+                }
+            )
+        return len(
+            pack({"shards": shard_count, "commands": envelope_cmds, "key": step_key})
+        )
+
     def evaluate(units: List[_Unit]) -> _Candidate:
         total = sum(u.seconds for u in units)
         most = min(max_number_of_shards, len(units))
@@ -837,7 +881,7 @@ def plan(
         planned, oversized, extra_file_shards = _serialize_commands(
             units, shard_of, len(commands)
         )
-        packed_bytes = len(pack(planned)) if oversized else 0
+        packed_bytes = packed_plan_size(planned, count, loads)
         # Track the slowest shard composed solely of timed units, so a guessed
         # unknown file never masks a timed oversized file that still needs cracking.
         known_max_load = known_max(shard_of, loads)
@@ -919,10 +963,13 @@ def plan(
                 splittable_on_slowest,
                 key=lambda i: (units[i].seconds, units[i].file, units[i].name),
             )
-        # A single indivisible unit alone on the slowest shard pins the step
-        # unless we are trying to pack into fewer shards.
+        # A single timed indivisible unit alone on the slowest shard pins the
+        # step unless we are trying to pack into fewer shards. Never stop early
+        # for an untimed (guessed) file: known oversized work must still crack.
         if not trying_fewer and len(on_slowest) == 1:
-            return None
+            sole = units[on_slowest[0]]
+            if keys[(sole.command_index, sole.file)] is not None:
+                return None
         splittable_any = [i for i, u in enumerate(units) if can_crack(u, blocked)]
         if not splittable_any:
             return None
@@ -1235,7 +1282,16 @@ def plan_step(
             raise ValueError("no test files found")
         _timings_error = ""  # a stubbed fetch_timings leaves it alone
         timings = fetch_timings(step_key, queue)
-        result = plan(discovered, timings)
+        prefix = os.path.relpath(cwd, root).replace(os.sep, "/")
+        prefix = "" if prefix == "." else prefix + "/"
+        result = plan(
+            discovered,
+            timings,
+            step_key=step_key,
+            prefix=prefix,
+            setup_count=len(setup),
+            total_commands=len(commands),
+        )
         if result is None:
             reason = (
                 _timings_error
@@ -1252,8 +1308,6 @@ def plan_step(
             else:
                 reason += "; no timeout_in_minutes to size a fallback plan"
         if result is not None:
-            prefix = os.path.relpath(cwd, root).replace(os.sep, "/")
-            prefix = "" if prefix == "." else prefix + "/"
             for index, (entry, planned) in enumerate(
                 zip(discovered, result["commands"])
             ):
@@ -1272,6 +1326,21 @@ def plan_step(
                 planned["fallback"] = (
                     min(runs, key=estimates.__getitem__) if estimates else runs[0]
                 )
+            if result["shards"] >= 2:
+                env_bytes = len(
+                    pack(
+                        {
+                            "shards": result["shards"],
+                            "commands": result["commands"],
+                            "key": step_key,
+                        }
+                    )
+                )
+                if env_bytes > MAX_PACKED_PLAN_BYTES:
+                    raise ValueError(
+                        f"packed shard plan is {env_bytes} bytes, over the "
+                        f"{MAX_PACKED_PLAN_BYTES}-byte limit"
+                    )
     except Exception as error:  # never block the step on its sharding
         result, reason = None, str(error)
     return result, summary(step_key, result, reason)
