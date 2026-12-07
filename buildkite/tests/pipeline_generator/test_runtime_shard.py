@@ -3842,6 +3842,41 @@ def test_temporary_collapse_of_one_file_does_not_lose_remaining_splits():
     }
 
 
+def test_swap_repair_keeps_shard_cap_plan_under_budget():
+    """At the 10-shard cap, bounded 1-for-1 swap repair rearranges existing
+    units when greedy LPT alone leaves one shard over budget."""
+    cmd = "pytest -v suite"
+    files = (
+        [f"tests/big_{i}.py" for i in range(7)]
+        + ["tests/split_fn.py", "tests/split_cases.py", "tests/small_300.py", "tests/small_200.py"]
+    )
+    commands = [{"command": cmd, "files": files, "selected": []}]
+    file_secs = {f"big_{i}.py": 1100 for i in range(7)}
+    file_secs.update(
+        {
+            "split_fn.py": 1300,
+            "split_cases.py": 1400,
+            "small_300.py": 300,
+            "small_200.py": 200,
+        }
+    )
+    timings = _timings(cmd, file_secs)
+    timings = _with_tests(
+        timings,
+        "split_fn.py",
+        {"test_f1": 700, "test_f2": 600},
+    )
+    timings = _with_tests(
+        timings,
+        "split_cases.py",
+        {"test_p[0]": 500, "test_p[1]": 500, "test_p[2]": 400},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 10
+    assert not result["overBudget"]
+    assert max(result["estimates"]) <= 1100.0
+
+
 def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
     """A split file owned only by shards [0, 1] of a 3-shard step is never
     imported by shard 2, including with explicit file args, `--deselect`, or

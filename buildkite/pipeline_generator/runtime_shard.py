@@ -509,6 +509,37 @@ def _pack_units(
             file_shards.setdefault(fkey, set()).add(shard)
         shard_of[index] = shard
         loads[shard] += unit.seconds
+
+    # If greedy packing still leaves a shard over budget, try bounded 1-for-1
+    # swaps from the slowest shard to strictly reduce the peak load.
+    if count > 1 and max_shard_seconds > 0 and max(loads) > max_shard_seconds:
+        for _ in range(len(units)):
+            slowest = max(range(count), key=lambda s: loads[s])
+            slow_load = loads[slowest]
+            if slow_load <= max_shard_seconds:
+                break
+            best_swap = None
+            best_pair_max = slow_load - 1e-6
+            slow_indices = [i for i, s in enumerate(shard_of) if s == slowest]
+            other_indices = [i for i, s in enumerate(shard_of) if s != slowest]
+            for i in slow_indices:
+                si = units[i].seconds
+                for j in other_indices:
+                    other = shard_of[j]
+                    sj = units[j].seconds
+                    if si <= sj:
+                        continue
+                    new_slow = slow_load - si + sj
+                    new_other = loads[other] - sj + si
+                    pair_max = max(new_slow, new_other)
+                    if pair_max < best_pair_max:
+                        best_pair_max = pair_max
+                        best_swap = (i, j, other, new_slow, new_other)
+            if best_swap is None:
+                break
+            i, j, other, new_slow, new_other = best_swap
+            shard_of[i], shard_of[j] = other, slowest
+            loads[slowest], loads[other] = new_slow, new_other
     return shard_of, loads
 
 
