@@ -509,10 +509,48 @@ def _pack_units(
             file_shards.setdefault(fkey, set()).add(shard)
         shard_of[index] = shard
         loads[shard] += unit.seconds
+    return shard_of, loads
 
-    # If greedy packing still leaves a shard over budget, try bounded 1-for-1
-    # swaps from the slowest shard to strictly reduce the peak load.
-    if count > 1 and max_shard_seconds > 0 and max(loads) > max_shard_seconds:
+
+def _repair_over_budget_pack(
+    units: List[_Unit],
+    count: int,
+    max_shard_seconds: float,
+    shard_of: List[int],
+    loads: List[float],
+) -> Tuple[List[int], List[float]]:
+    """Repair an over-budget packing at the shard cap using Best-Fit Decreasing
+    followed by bounded 1-for-1 swaps from the slowest shard."""
+    # Try Best-Fit Decreasing: largest unit first into the fullest shard that
+    # still stays within max_shard_seconds, falling back to least-loaded.
+    bfd_loads = [0.0] * count
+    bfd_shard_of = [0] * len(units)
+    order = sorted(
+        range(len(units)),
+        key=lambda i: (
+            -units[i].seconds,
+            units[i].command_index,
+            units[i].file,
+            units[i].name,
+        ),
+    )
+    for index in order:
+        sec = units[index].seconds
+        fitting = [s for s in range(count) if bfd_loads[s] + sec <= max_shard_seconds]
+        if fitting:
+            shard = max(fitting, key=lambda s: (bfd_loads[s], -s))
+        else:
+            shard = min(range(count), key=lambda s: (bfd_loads[s], s))
+        bfd_shard_of[index] = shard
+        bfd_loads[shard] += sec
+
+    if max(bfd_loads) < max(loads):
+        shard_of, loads = bfd_shard_of, bfd_loads
+    else:
+        shard_of, loads = list(shard_of), list(loads)
+
+    # If still over budget, try bounded 1-for-1 swaps from the slowest shard.
+    if max(loads) > max_shard_seconds:
         for _ in range(len(units)):
             slowest = max(range(count), key=lambda s: loads[s])
             slow_load = loads[slowest]
@@ -888,6 +926,17 @@ def plan(
             count += 1
             shard_of, loads = _pack_units(
                 cur_units, count, max_shard_seconds, fan_out_caps_for(cur_units, count)
+            )
+        # Only repair at the shard cap so below-cap whole-file packing never
+        # silently drops shards without meeting SHARD_REDUCE_HEADROOM_SECONDS.
+        if (
+            count == most
+            and count > 1
+            and max_shard_seconds > 0
+            and max(loads) > max_shard_seconds
+        ):
+            shard_of, loads = _repair_over_budget_pack(
+                cur_units, count, max_shard_seconds, shard_of, loads
             )
 
         # One timed test over the budget sets the step's time whatever the

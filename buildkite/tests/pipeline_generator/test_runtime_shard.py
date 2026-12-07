@@ -3877,6 +3877,54 @@ def test_swap_repair_keeps_shard_cap_plan_under_budget():
     assert max(result["estimates"]) <= 1100.0
 
 
+def test_cap_repair_uses_best_fit_decreasing_when_swaps_stall():
+    """At the 10-shard cap, Best-Fit Decreasing repair brings a step under
+    budget even when greedy LPT + 1-for-1 swaps stall at a local optimum."""
+    cmd = "pytest -v suite"
+    files = [f"tests/big_{i}.py" for i in range(5)] + ["tests/a.py", "tests/b.py"]
+    commands = [{"command": cmd, "files": files, "selected": []}]
+    file_secs = {f"big_{i}.py": 1100 for i in range(5)}
+    file_secs.update({"a.py": 3000, "b.py": 2000})
+    timings = _timings(cmd, file_secs)
+    timings = _with_tests(
+        timings,
+        "a.py",
+        {
+            "test_p[0]": 300,
+            "test_p[1]": 400,
+            "test_p[2]": 400,
+            "test_p[3]": 900,
+            "test_p[4]": 700,
+            "test_other": 300,
+        },
+    )
+    timings = _with_tests(
+        timings,
+        "b.py",
+        {"test_q[0]": 500, "test_q[1]": 900, "test_q[2]": 600},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 10
+    assert not result["overBudget"]
+    assert max(result["estimates"]) <= 1100.0
+
+
+def test_whole_file_packing_preserves_shard_reduce_headroom():
+    """Below the shard cap, whole-file packing must not silently drop a shard
+    below SHARD_REDUCE_HEADROOM_SECONDS via swap repair."""
+    cmd = "pytest -v suite"
+    files = [f"tests/f{i}.py" for i in range(5)]
+    commands = [{"command": cmd, "files": files, "selected": []}]
+    timings = _timings(
+        cmd, {"f0.py": 580, "f1.py": 480, "f2.py": 400, "f3.py": 300, "f4.py": 300}
+    )
+    timings["setupMs"] = 60_000
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 3
+    assert max(result["estimates"]) <= 780.0
+    assert not result["overBudget"]
+
+
 def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
     """A split file owned only by shards [0, 1] of a 3-shard step is never
     imported by shard 2, including with explicit file args, `--deselect`, or
