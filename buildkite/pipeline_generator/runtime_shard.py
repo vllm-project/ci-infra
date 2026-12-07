@@ -1078,6 +1078,7 @@ def plan(
         state: _Candidate,
         trying_fewer: bool,
         blocked: Set[Tuple[int, str, str, str]],
+        allow_early_stop: bool = True,
     ) -> Optional[int]:
         units = state.units
         shard_of = state.shard_of
@@ -1101,7 +1102,7 @@ def plan(
         # A single timed indivisible unit alone on the slowest shard pins the
         # step unless we are trying to pack into fewer shards. Never stop early
         # for an untimed (guessed) file: known oversized work must still crack.
-        if not trying_fewer and len(on_slowest) == 1:
+        if allow_early_stop and not trying_fewer and len(on_slowest) == 1:
             sole = units[on_slowest[0]]
             if keys[(sole.command_index, sole.file)] is not None:
                 return None
@@ -1128,6 +1129,7 @@ def plan(
                 else max(1, math.ceil(total / reduce_budget))
             )
             over_budget = max(working.loads) > max_shard_seconds
+            best_over_budget = max(best.loads) > max_shard_seconds
             if over_budget:
                 # When an indivisible test pins the finish time, cracking
                 # other files can still pack into fewer shards at the same wall.
@@ -1141,11 +1143,17 @@ def plan(
             even_share = total / max(working.count, 1)
             if (
                 not over_budget
+                and not best_over_budget
                 and not trying_fewer
                 and max(working.loads) - even_share < BALANCE_MIN_GAIN_SECONDS
             ):
                 break
-            target_index = pick_target(working, trying_fewer, blocked)
+            target_index = pick_target(
+                working,
+                trying_fewer,
+                blocked,
+                allow_early_stop=not best_over_budget,
+            )
             if target_index is None:
                 break
             target = working.units[target_index]

@@ -3925,6 +3925,39 @@ def test_whole_file_packing_preserves_shard_reduce_headroom():
     assert not result["overBudget"]
 
 
+def test_balanced_temporary_collapse_does_not_stop_over_budget_search():
+    """When a temporary collapsed state looks balanced under budget while the
+    restored best plan is still over budget, the planner keeps cracking
+    remaining splittable units until the restored plan fits."""
+    cmd = "pytest -v suite"
+    commands = [
+        {"command": cmd, "files": ["tests/a.py", "tests/b.py"], "selected": []}
+    ]
+    timings = _timings(cmd, {"a.py": 1200, "b.py": 1800})
+    timings["setupMs"] = 60_000
+    timings = _with_tests(
+        timings,
+        "a.py",
+        {"test_a1": 700, "test_a2": 200},
+    )
+    timings = _with_tests(
+        timings,
+        "b.py",
+        {
+            "test_b1[0]": 100,
+            "test_b1[1]": 200,
+            "test_b1[2]": 200,
+            "test_b2[0]": 400,
+            "test_b2[1]": 900,
+        },
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 3
+    assert not result["overBudget"]
+    assert result["estimates"] == [900.0, 900.0, 900.0]
+    assert set(result["commands"][0]["split"]) == {"tests/a.py", "tests/b.py"}
+
+
 def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
     """A split file owned only by shards [0, 1] of a 3-shard step is never
     imported by shard 2, including with explicit file args, `--deselect`, or
