@@ -13,6 +13,12 @@ MIRRORS_DIR="/var/lib/buildkite-agent/git-mirrors"
 MIRROR="${MIRRORS_DIR}/${REPO_URL//[^a-zA-Z0-9]/-}"
 
 sudo install -d -o buildkite-agent -g buildkite-agent "${MIRRORS_DIR}"
-sudo -u buildkite-agent git clone --mirror "${REPO_URL}" "${MIRROR}"
+# Branches and tags only: a plain --mirror also takes every refs/pull/* ref
+# (2.3 GB vs about 0.4 GB in the 2026-12-07 canary). The agent fetches the
+# job's own commit into the mirror at checkout time.
+sudo -u buildkite-agent git init --bare --quiet "${MIRROR}"
+sudo -u buildkite-agent git -C "${MIRROR}" remote add origin "${REPO_URL}"
+sudo -u buildkite-agent git -C "${MIRROR}" config remote.origin.mirror true
+sudo -u buildkite-agent git -C "${MIRROR}" fetch --quiet origin "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
 sudo -u buildkite-agent git -C "${MIRROR}" rev-parse --verify refs/heads/main
 sudo du -sh "${MIRROR}"
