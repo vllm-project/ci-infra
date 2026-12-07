@@ -1,0 +1,31 @@
+name: ci_selector tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - ".github/workflows/ci-selector-tests.yml"
+      - "buildkite/ci_selector/**"
+      - "buildkite/pipeline_generator/**"
+  workflow_dispatch:
+    inputs:
+      vllm_remote:
+        description: "vLLM repository to test against. Defaults to upstream."
+      vllm_ref:
+        description: "Commit or branch. Defaults to the commit in VLLM_PIN."
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  test:
+    if: github.repository == 'vllm-project/ci-infra'
+    uses: vllm-project/ci-infra/.github/workflows/_reusable-ci-selector-tests.yml@main
+    with:
+      vllm_remote: ${{ inputs.vllm_remote || '' }}
+      vllm_ref: ${{ inputs.vllm_ref || '' }}

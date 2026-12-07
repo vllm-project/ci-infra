@@ -1,6 +1,9 @@
 import copy
-from step import Step
+
 from constants import DeviceType
+from plugin.analytics import get_buildkite_analytics_token_env
+from plugin.hf_token import get_hf_readonly_token_env
+from step import Step
 
 HF_HOME = "/root/.cache/huggingface"
 
@@ -10,11 +13,7 @@ nebius_h200_plugin_template = {
             "containers": [
                 {
                     "image": "",
-                    "resources": {
-                        "limits": {
-                            "nvidia.com/gpu": 8
-                        }
-                    },
+                    "resources": {"limits": {"nvidia.com/gpu": 8}},
                     "volumeMounts": [
                         {"name": "devshm", "mountPath": "/dev/shm"},
                         {"name": "hf-cache", "mountPath": "/root/.cache/huggingface"},
@@ -32,6 +31,7 @@ nebius_h200_plugin_template = {
                                 }
                             },
                         },
+                        get_buildkite_analytics_token_env(),
                     ],
                 }
             ],
@@ -50,10 +50,27 @@ nebius_h200_plugin_template = {
 h100_plugin_template = {
     "kubernetes": {
         "podSpec": {
+            "runtimeClassName": "nvidia",
+            "hostNetwork": False,
+            "automountServiceAccountToken": False,
+            "serviceAccountName": "h100-job",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "nodeSelector": {"vllm.ai/ci-pool": "h100-isolated"},
+            "dnsPolicy": "ClusterFirst",
+            "imagePullSecrets": [
+                {"name": "k8s-ecr-login-renew-docker-secret"},
+            ],
             "containers": [
                 {
                     "image": "",
                     "resources": {"limits": {"nvidia.com/gpu": ""}},
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
                     "volumeMounts": [
                         {"name": "devshm", "mountPath": "/dev/shm"},
                         {"name": "hf-cache", "mountPath": HF_HOME},
@@ -62,23 +79,20 @@ h100_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": HF_HOME},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
+                        get_hf_readonly_token_env(),
+                        get_buildkite_analytics_token_env(),
                     ],
                 }
             ],
             "volumes": [
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
+                    # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+                    # (~50-100 GiB free after container images), so disk-backed emptyDir
+                    # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+                    # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
                     "name": "hf-cache",
-                    "hostPath": {"path": "/mnt/hf-cache", "type": "DirectoryOrCreate"},
+                    "emptyDir": {"medium": "Memory"},
                 },
             ],
         }
@@ -110,6 +124,7 @@ a100_plugin_template = {
                                 }
                             },
                         },
+                        get_buildkite_analytics_token_env(),
                     ],
                 }
             ],
@@ -125,8 +140,262 @@ a100_plugin_template = {
     }
 }
 
+# B200 admission requires isolated per-job storage; never remount host caches.
+b200_plugin_template = {
+    "kubernetes": {
+        "podSpec": {
+            "runtimeClassName": "nvidia",
+            "hostNetwork": False,
+            "automountServiceAccountToken": False,
+            "serviceAccountName": "b200-job",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "nodeSelector": {"vllm.ai/ci-pool": "b200-isolated"},
+            "dnsPolicy": "ClusterFirst",
+            "imagePullSecrets": [
+                {"name": "k8s-ecr-login-renew-docker-secret"},
+            ],
+            "containers": [
+                {
+                    "image": "",
+                    "resources": {"limits": {"nvidia.com/gpu": ""}},
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
+                    "volumeMounts": [
+                        {"name": "devshm", "mountPath": "/dev/shm"},
+                        {"name": "raid", "mountPath": "/raid"},
+                        {"name": "shared", "mountPath": "/mnt/shared"},
+                    ],
+                    "env": [
+                        {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
+                        {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
+                        # Isolated B200 pods run with hostNetwork=False, so the
+                        # host-netns RoCEv2 Ethernet NIC (mlx5_12) has no valid
+                        # GID in the pod netns and breaks NCCL GIN / UCX. Pin
+                        # both transports to the node-local full-PKey IB HCA
+                        # (mlx5_0) so single-node DeepEP v2 and NIXL work
+                        # without host networking.
+                        {"name": "NCCL_IB_HCA", "value": "=mlx5_0"},
+                        {"name": "UCX_NET_DEVICES", "value": "mlx5_0:1,eth0,lo"},
+                        {"name": "HF_HOME", "value": "/raid/hf_cache"},
+                        get_hf_readonly_token_env(),
+                        get_buildkite_analytics_token_env(),
+                    ],
+                }
+            ],
+            "volumes": [
+                {"name": "devshm", "emptyDir": {"medium": "Memory"}},
+                {
+                    "name": "raid",
+                    "emptyDir": {},
+                },
+                {
+                    "name": "shared",
+                    "emptyDir": {},
+                },
+            ],
+        }
+    }
+}
+
+h100_rh_plugin_template = {
+    "kubernetes": {
+        "podSpec": {
+            "serviceAccountName": "buildkite-anyuid",
+            "securityContext": {"fsGroup": 0},
+            "containers": [
+                {
+                    "image": "",
+                    "resources": {"limits": {"nvidia.com/gpu": ""}},
+                    "securityContext": {"runAsUser": 0, "runAsGroup": 0},
+                    "volumeMounts": [
+                        {"name": "devshm", "mountPath": "/dev/shm"},
+                        {"name": "ci-cache", "mountPath": "/ci-cache"},
+                    ],
+                    "env": [
+                        {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
+                        {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
+                        {"name": "HF_HOME", "value": "/ci-cache/hf_home"},
+                        {
+                            "name": "HF_TOKEN",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "hf-token-secret",
+                                    "key": "token",
+                                }
+                            },
+                        },
+                        get_buildkite_analytics_token_env(),
+                    ],
+                }
+            ],
+            "nodeSelector": {"vllm.ci/gpu-pool": "upstream-ci-h100"},
+            "volumes": [
+                {"name": "devshm", "emptyDir": {"medium": "Memory"}},
+                {
+                    "name": "ci-cache",
+                    "hostPath": {
+                        "path": "/var/mnt/ci-cache",
+                        "type": "DirectoryOrCreate",
+                    },
+                },
+            ],
+        }
+    }
+}
+
+
+# Per-GPU sizing constants (g6.12xlarge = 48 vCPU / 192 GiB / 4 GPUs).
+L4_CPU_PER_GPU = 10  # requests only; no cpu limit (jobs are GPU-bound)
+L4_MEM_PER_GPU = "40Gi"  # requests only; scheduling honesty, not a cap
+L4_SHM_PER_GPU = "24Gi"  # 4-GPU job -> 96Gi = today's effective node RAM/2
+
+l4_plugin_template = {
+    "kubernetes": {
+        "metadata": {
+            "annotations": {
+                # Never let the autoscaler evict a running CI job.
+                "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+                "karpenter.sh/do-not-disrupt": "true",
+            }
+        },
+        "podSpec": {
+            "priorityClassName": "ci",
+            "serviceAccountName": "l4-job",
+            "tolerations": [
+                {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+            ],
+            "nodeSelector": {"vllm.ai/ci-pool": "l4-isolated"},
+            "containers": [
+                {
+                    "image": "",
+                    "resources": {
+                        "limits": {"nvidia.com/gpu": ""},
+                        "requests": {"nvidia.com/gpu": "", "cpu": "", "memory": ""},
+                    },
+                    "volumeMounts": [
+                        {"name": "devshm", "mountPath": "/dev/shm"},
+                        {"name": "hf-cache", "mountPath": "/fsx/hf_cache"},
+                    ],
+                    "env": [
+                        {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
+                        {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
+                        {"name": "HF_HOME", "value": "/fsx/hf_cache"},
+                        {"name": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
+                        get_hf_readonly_token_env(),
+                    ],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
+                }
+            ],
+            "volumes": [
+                {"name": "devshm", "emptyDir": {"medium": "Memory", "sizeLimit": ""}},
+                {"name": "hf-cache", "emptyDir": {}},
+            ],
+            "automountServiceAccountToken": False,
+            "hostNetwork": False,
+            "dnsPolicy": "ClusterFirst",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+        },
+    }
+}
+
+
+# Per-GPU sizing for intel-gpu-k8s.
+INTEL_CPU_REQUEST_PER_GPU = 8
+INTEL_CPU_LIMIT_PER_GPU = 32
+INTEL_MEM_REQUEST_PER_GPU = 32
+INTEL_MEM_LIMIT_PER_GPU = 64
+INTEL_SHM_PER_GPU = 8
+
+intel_gpu_k8s_plugin_template = {
+    "kubernetes": {
+        "checkout": {"skip": True},
+        "podSpec": {
+            "resourceClaims": [
+                {"name": "gpu", "resourceClaimTemplateName": ""},
+            ],
+            "containers": [
+                {
+                    "image": "",
+                    "env": [
+                        {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
+                        {"name": "VLLM_TEST_DEVICE", "value": "xpu"},
+                        {"name": "VLLM_DISABLE_COMPILE_CACHE", "value": "1"},
+                        {"name": "HF_HOME", "value": "/data/huggingface"},
+                        {
+                            "name": "HF_TOKEN",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "hf-token-secret",
+                                    "key": "token",
+                                },
+                            },
+                        },
+                        get_buildkite_analytics_token_env(),
+                    ],
+                    "resources": {
+                        "claims": [{"name": "gpu"}],
+                        "requests": {"cpu": "", "memory": ""},
+                        "limits": {"cpu": "", "memory": ""},
+                    },
+                    "volumeMounts": [
+                        {"name": "dshm", "mountPath": "/dev/shm"},
+                        {
+                            "name": "hf-cache",
+                            "mountPath": "/data/huggingface",
+                        },
+                    ],
+                },
+            ],
+            "volumes": [
+                {
+                    "name": "dshm",
+                    "emptyDir": {"medium": "Memory", "sizeLimit": ""},
+                },
+                {
+                    "name": "hf-cache",
+                    "hostPath": {
+                        "path": "/data/huggingface",
+                        "type": "DirectoryOrCreate",
+                    },
+                },
+            ],
+        },
+    },
+}
+
 
 def get_k8s_plugin(step: Step, image: str):
+    if step.device == DeviceType.INTEL_GPU_K8S:
+        num_gpus = step.num_devices or 1
+        plugin = copy.deepcopy(intel_gpu_k8s_plugin_template)
+        pod_spec = plugin["kubernetes"]["podSpec"]
+        pod_spec["resourceClaims"][0]["resourceClaimTemplateName"] = f"b70-{num_gpus}"
+        pod_spec["containers"][0]["image"] = image
+        resources = pod_spec["containers"][0]["resources"]
+        resources["requests"] = {
+            "cpu": str(INTEL_CPU_REQUEST_PER_GPU * num_gpus),
+            "memory": f"{INTEL_MEM_REQUEST_PER_GPU * num_gpus}Gi",
+        }
+        resources["limits"] = {
+            "cpu": str(INTEL_CPU_LIMIT_PER_GPU * num_gpus),
+            "memory": f"{INTEL_MEM_LIMIT_PER_GPU * num_gpus}Gi",
+        }
+        pod_spec["volumes"][0]["emptyDir"]["sizeLimit"] = (
+            f"{INTEL_SHM_PER_GPU * num_gpus}Gi"
+        )
+        return plugin
+
     plugin = None
     if step.device == DeviceType.H100:
         plugin = copy.deepcopy(h100_plugin_template)
@@ -134,11 +403,29 @@ def get_k8s_plugin(step: Step, image: str):
         plugin = copy.deepcopy(nebius_h200_plugin_template)
     elif step.device == DeviceType.A100.value:
         plugin = copy.deepcopy(a100_plugin_template)
+    elif step.device == DeviceType.B200_K8S:
+        plugin = copy.deepcopy(b200_plugin_template)
+    elif step.device == DeviceType.L4:
+        plugin = copy.deepcopy(l4_plugin_template)
 
-    if step.device == DeviceType.H100:
-        image = image.replace("public.ecr.aws", "936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache")
+    if step.device in (DeviceType.H100, DeviceType.B200_K8S):
+        image = image.replace(
+            "public.ecr.aws",
+            "936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache",
+        )
     plugin["kubernetes"]["podSpec"]["containers"][0]["image"] = image
     plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"][
         "nvidia.com/gpu"
     ] = step.num_devices or 1
+
+    if step.device == DeviceType.L4:
+        num_gpus = step.num_devices or 1
+        pod_spec = plugin["kubernetes"]["podSpec"]
+        requests = pod_spec["containers"][0]["resources"]["requests"]
+        requests["nvidia.com/gpu"] = num_gpus
+        requests["cpu"] = str(num_gpus * L4_CPU_PER_GPU)
+        requests["memory"] = f"{num_gpus * int(L4_MEM_PER_GPU[:-2])}Gi"
+        pod_spec["volumes"][0]["emptyDir"]["sizeLimit"] = (
+            f"{num_gpus * int(L4_SHM_PER_GPU[:-2])}Gi"
+        )
     return plugin

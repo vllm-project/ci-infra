@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 from pydantic import model_validator
 from typing_extensions import Self
@@ -16,22 +16,55 @@ class Step(BaseModel):
     depends_on: Optional[List[str]] = None
     commands: Optional[List[str]] = None
     device: Optional[str] = None
+    agent_tags: Optional[Dict[str, str]] = None
     num_devices: Optional[int] = None
     num_nodes: Optional[int] = None
     source_file_dependencies: Optional[List[str]] = None
     soft_fail: Optional[bool] = False
     parallelism: Optional[int] = None
+    concurrency: Optional[int] = Field(default=None, gt=0, strict=True)
+    concurrency_group: Optional[str] = None
+    timeout_in_minutes: Optional[int] = None
     mount_buildkite_agent: Optional[bool] = False
     env: Optional[Dict[str, str]] = None
     retry: Optional[Dict[str, Any]] = None
     optional: Optional[bool] = False
     no_plugin: Optional[bool] = False
+    no_gpu: Optional[bool] = False
+    dind: bool = True
     mirror: Optional[Dict[str, Dict[str, Any]]] = None
+    # Plan this step's tests into shards from main's timings (runtime_shard.py).
+    # Unset follows the pipeline config's automatic_shard_default.
+    automatic_shard: Optional[bool] = None
+    # Set by read_steps_from_job_dir: the step's yaml file, and whether the step
+    # lists that file itself.
+    source_file: Optional[str] = Field(default=None, exclude=True)
+    source_file_declared: bool = Field(default=False, exclude=True)
+
+    def otel_tracing_enabled(self) -> bool:
+        config = get_global_config()
+        treatment_branch = os.getenv("CI_INFRA_OTEL_TREATMENT_BRANCH", "")
+        trusted_branch = config["branch"] == "main" or bool(
+            treatment_branch
+            and treatment_branch == config["branch"]
+            and os.getenv("BUILDKITE_SOURCE") == "api"
+        )
+        return bool(
+            config["github_repo_name"] == "vllm-project/vllm"
+            and trusted_branch
+            and config["pull_request"] == "false"
+        )
 
     @model_validator(mode="after")
     def validate_multi_node(self) -> Self:
         if self.num_nodes and not self.num_devices:
             raise ValueError("'num_devices' must be defined if 'num_nodes' is defined.")
+        if (self.concurrency is None) != (self.concurrency_group is None):
+            raise ValueError(
+                "'concurrency' and 'concurrency_group' must be defined together."
+            )
+        if self.concurrency_group is not None and not self.concurrency_group.strip():
+            raise ValueError("'concurrency_group' must be a nonempty string.")
         return self
 
     @classmethod
@@ -61,6 +94,12 @@ def read_steps_from_job_dir(job_dir: str):
                 data = yaml.safe_load(f)
             group_depends_on = data.get("depends_on")
             file_steps = parse_steps_from_yaml(data)
+            source_file = os.path.relpath(yaml_path)
+            for step in file_steps:
+                step.source_file = source_file
+                step.source_file_declared = source_file in (
+                    step.source_file_dependencies or []
+                )
             if group_depends_on:
                 for step in file_steps:
                     if not step.depends_on:
@@ -70,10 +109,12 @@ def read_steps_from_job_dir(job_dir: str):
                         and global_config["github_repo_name"] == "vllm-project/vllm"
                     ):
                         step.working_dir = "/vllm-workspace/tests"
-                    step.source_file_dependencies = getattr(step, "source_file_dependencies", [])
+                    step.source_file_dependencies = getattr(
+                        step, "source_file_dependencies", []
+                    )
                     if not step.source_file_dependencies:
                         step.source_file_dependencies = []
-                    step.source_file_dependencies.append(os.path.relpath(yaml_path))
+                    step.source_file_dependencies.append(source_file)
             steps.extend(file_steps)
     return steps
 

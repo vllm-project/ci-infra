@@ -1,8 +1,17 @@
-from typing import TypedDict, List, Dict, Optional
-import yaml
+import json
 import os
 import re
+from typing import Dict, FrozenSet, List, Optional, TypedDict
+
+import yaml
+
+from constants import Platform
 from utils_lib.git_utils import get_merge_base_commit, get_list_file_diff, get_pr_labels
+
+
+ONLY_STEP_KEYS_ENV_VAR = "VLLM_CI_ONLY_STEP_KEYS"
+PLATFORM_ENV_VAR = "VLLM_CI_PLATFORM"
+STEP_KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
 class GlobalConfig(TypedDict):
@@ -17,13 +26,26 @@ class GlobalConfig(TypedDict):
     run_all_patterns: Optional[List[str]] = None
     run_all_exclude_patterns: Optional[List[str]] = None
     nightly: Optional[str] = "0"
+    torch_nightly: Optional[str] = "0"
+    aiter_nightly: Optional[str] = "0"
     run_all: bool = False
+    # run_all comes only from cuda_only_run_all_patterns files: AMD steps skip it.
+    cuda_only_run_all: bool = False
+    # Like run_all, but runs only the AMD steps. For files that do not trigger
+    # run_all but still need all of AMD, e.g. docker/Dockerfile.rocm_base.
+    # Has its own excludes; run_all_exclude_patterns does not apply.
+    amd_run_all_patterns: Optional[List[str]] = None
+    amd_run_all_exclude_patterns: Optional[List[str]] = None
+    amd_run_all: bool = False
     docs_only_disable: Optional[str] = "0"
     merge_base_commit: Optional[str] = None
     fail_fast: bool = False
     use_precompiled: bool = False
     queue_routing: Dict[str, str] = {}
     step_filter: Dict[str, List[str]] = {}
+    only_step_keys: Optional[FrozenSet[str]] = None
+    platform: Optional[Platform] = None
+    automatic_shard_default: bool = False
 
 
 config = None
@@ -40,10 +62,24 @@ def init_global_config(pipeline_config_path: str):
         pipeline_config["github_repo_name"] = "vllm-project/vllm"
 
     branch = os.getenv("BUILDKITE_BRANCH")
+    if branch:
+        # Fork PRs arrive as "owner:branch" (e.g. "octocat:my-feature"), so the
+        # colon must be allowed. It is not a shell metacharacter, so permitting
+        # it does not reintroduce command-injection risk.
+        if not re.match(r"^[a-zA-Z0-9._/:-]+$", branch):
+            raise ValueError(
+                f"Invalid branch name: {branch}. Contains disallowed characters."
+            )
     pull_request = os.getenv("BUILDKITE_PULL_REQUEST")
     merge_base_commit = get_merge_base_commit()
     list_file_diff = get_list_file_diff(branch, merge_base_commit)
     pr_labels = get_pr_labels(pull_request, pipeline_config["github_repo_name"])
+
+    run_all_patterns = pipeline_config.get("run_all_patterns", None)
+    run_all_exclude_patterns = pipeline_config.get("run_all_exclude_patterns", None)
+    run_all = _should_run_all(
+        pr_labels, list_file_diff, run_all_patterns, run_all_exclude_patterns
+    )
 
     config = GlobalConfig(
         name=pipeline_config["name"],
@@ -55,14 +91,28 @@ def init_global_config(pipeline_config_path: str):
         commit=os.getenv("BUILDKITE_COMMIT"),
         pull_request=pull_request,
         docs_only_disable=os.getenv("DOCS_ONLY_DISABLE", "0"),
-        run_all_patterns=pipeline_config.get("run_all_patterns", None),
-        run_all_exclude_patterns=pipeline_config.get("run_all_exclude_patterns", None),
+        run_all_patterns=run_all_patterns,
+        run_all_exclude_patterns=run_all_exclude_patterns,
         nightly=os.getenv("NIGHTLY", "0"),
-        run_all=_should_run_all(
+        torch_nightly=os.getenv("TORCH_NIGHTLY", "0"),
+        aiter_nightly=os.getenv("AITER_NIGHTLY", "0"),
+        run_all=run_all,
+        cuda_only_run_all=run_all
+        and not _should_run_all(
             pr_labels,
             list_file_diff,
-            pipeline_config.get("run_all_patterns", None),
-            pipeline_config.get("run_all_exclude_patterns", None),
+            run_all_patterns,
+            (run_all_exclude_patterns or [])
+            + (pipeline_config.get("cuda_only_run_all_patterns") or []),
+        ),
+        amd_run_all_patterns=pipeline_config.get("amd_run_all_patterns", None),
+        amd_run_all_exclude_patterns=pipeline_config.get(
+            "amd_run_all_exclude_patterns", None
+        ),
+        amd_run_all=_matches_run_all_patterns(
+            list_file_diff,
+            pipeline_config.get("amd_run_all_patterns", None),
+            pipeline_config.get("amd_run_all_exclude_patterns", None),
         ),
         merge_base_commit=merge_base_commit,
         list_file_diff=list_file_diff,
@@ -70,6 +120,13 @@ def init_global_config(pipeline_config_path: str):
         use_precompiled=False,
         queue_routing=pipeline_config.get("queue_routing", {}),
         step_filter=pipeline_config.get("step_filter", {}),
+        only_step_keys=_parse_only_step_keys(os.getenv(ONLY_STEP_KEYS_ENV_VAR)),
+        platform=_parse_platform(
+            os.getenv(PLATFORM_ENV_VAR), os.getenv("TORCH_NIGHTLY") == "1"
+        ),
+        # In the checkout's config, not a default here: release branches run
+        # this generator on their own older steps, which never opted in.
+        automatic_shard_default=bool(pipeline_config.get("automatic_shard_default")),
     )
     if "ready-run-all-tests" in pr_labels:
         config["run_all"] = True
@@ -86,6 +143,49 @@ def get_global_config():
     return config
 
 
+def _parse_only_step_keys(value: Optional[str]) -> Optional[FrozenSet[str]]:
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"{ONLY_STEP_KEYS_ENV_VAR} must be a JSON array of step keys."
+        ) from error
+    if not isinstance(parsed, list) or not parsed:
+        raise ValueError(f"{ONLY_STEP_KEYS_ENV_VAR} must be a non-empty JSON array.")
+    if any(
+        not isinstance(key, str) or not STEP_KEY_PATTERN.fullmatch(key)
+        for key in parsed
+    ):
+        raise ValueError(f"{ONLY_STEP_KEYS_ENV_VAR} contains an invalid step key.")
+    if len(set(parsed)) != len(parsed):
+        raise ValueError(f"{ONLY_STEP_KEYS_ENV_VAR} contains duplicate step keys.")
+    return frozenset(parsed)
+
+
+def _parse_platform(value: Optional[str], torch_nightly: bool) -> Optional[Platform]:
+    platform = None
+    if value and value.strip():
+        try:
+            platform = Platform(value.strip().lower())
+        except ValueError as error:
+            raise ValueError(
+                f"{PLATFORM_ENV_VAR} must be one of: "
+                + ", ".join(p.value for p in Platform)
+            ) from error
+    if torch_nightly:
+        # Torch nightly validates the CUDA torch build. ROCm pins its own torch
+        # and gains nothing from it.
+        if platform not in (None, Platform.CUDA):
+            raise ValueError(
+                f"TORCH_NIGHTLY runs only CUDA jobs, so "
+                f"{PLATFORM_ENV_VAR}={platform.value} cannot be combined with it."
+            )
+        return Platform.CUDA
+    return platform
+
+
 def _validate_pipeline_config(pipeline_config: Dict):
     if not pipeline_config["name"]:
         raise ValueError("Pipeline name is required")
@@ -95,6 +195,12 @@ def _validate_pipeline_config(pipeline_config: Dict):
         raise ValueError("Registries are required")
     if not pipeline_config["repositories"]:
         raise ValueError("Repositories are required")
+    if "github_repo_name" in pipeline_config:
+        repo_name = pipeline_config["github_repo_name"]
+        if not re.match(r"^vllm-project/[a-zA-Z0-9._-]+$", repo_name):
+            raise ValueError(
+                f"Invalid github_repo_name: {repo_name}. Must be in format vllm-project/repo_name"
+            )
     for job_dir in pipeline_config["job_dirs"]:
         if not os.path.exists(job_dir):
             raise ValueError(f"Job directory not found: {job_dir}")
@@ -109,8 +215,24 @@ def _should_run_all(
     """Determine if the pipeline should run all tests."""
     if os.getenv("RUN_ALL") == "1":
         return True
+    if os.getenv("TORCH_NIGHTLY") == "1":
+        # A full torch-nightly run also runs the full suite on the pinned torch.
+        return True
     if "ready-run-all-tests" in pr_labels:
         return True
+    return _matches_run_all_patterns(
+        list_file_diff, run_all_patterns, run_all_exclude_patterns
+    )
+
+
+def _matches_run_all_patterns(
+    list_file_diff: List[str],
+    run_all_patterns: Optional[List[str]],
+    run_all_exclude_patterns: Optional[List[str]],
+) -> bool:
+    """Whether a changed file matches a pattern and none of the excludes."""
+    run_all_patterns = run_all_patterns or []
+    run_all_exclude_patterns = run_all_exclude_patterns or []
     for file in list_file_diff:
         pattern_matched = False
         for pattern in run_all_patterns:

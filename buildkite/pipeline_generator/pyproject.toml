@@ -24,7 +24,17 @@ py-modules = [
     "utils",
     "global_config",
     "constants",
+    "recorder_switches",
+    "amd",
+    "runtime_shard",
+    "runtime_shard_plugin",
+    "runtime_shard_coverage",
+    "unblock_jobs",
+    "selector_gate",
 ]
 
 [tool.setuptools.packages.find]
-include = [".", "plugin", "utils_lib"]
+include = [".", "otel_helpers", "plugin", "utils_lib"]
+
+[tool.setuptools.package-data]
+otel_helpers = ["*.sh"]

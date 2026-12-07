@@ -64,7 +64,20 @@ variable "VLLM_USE_PRECOMPILED" {
   default = "0"
 }
 
+# Kernel symbol map for the CI test selector: "1" makes the csrc-build stage
+# record which source file produced each GPU kernel symbol, and adds the
+# kernel-symbol-map export target below. Off for PR builds.
+variable "VLLM_KERNEL_SYMBOL_MAP" {
+  default = "0"
+}
+
 variable "VLLM_MERGE_BASE_COMMIT" {
+  default = ""
+}
+
+# The commit a PR branched from, as a cache source only. Unlike the
+# VLLM_MERGE_BASE_COMMIT build arg, it does not change the cache key.
+variable "VLLM_CACHE_MERGE_BASE_COMMIT" {
   default = ""
 }
 
@@ -88,6 +101,12 @@ variable "CACHE_FROM_BASE" {
   default = ""
 }
 
+# The name the vLLM image build scripts export; used when CACHE_FROM_BASE
+# is unset.
+variable "CACHE_FROM_BASE_BRANCH" {
+  default = ""
+}
+
 variable "CACHE_FROM_MAIN" {
   default = ""
 }
@@ -104,8 +123,10 @@ function "get_cache_from" {
     BUILDKITE_COMMIT != "" ? "type=registry,ref=${REGISTRY}/vllm-ci-test-cache:${BUILDKITE_COMMIT},mode=max" : "",
     PARENT_COMMIT != "" ? "type=registry,ref=${REGISTRY}/vllm-ci-test-cache:${PARENT_COMMIT},mode=max" : "",
     VLLM_MERGE_BASE_COMMIT != "" ? "type=registry,ref=${REGISTRY}/vllm-ci-test-cache:${VLLM_MERGE_BASE_COMMIT},mode=max" : "",
+    VLLM_CACHE_MERGE_BASE_COMMIT != "" ? "type=registry,ref=${REGISTRY}/vllm-ci-test-cache:${VLLM_CACHE_MERGE_BASE_COMMIT},mode=max" : "",
     CACHE_FROM != "" ? "type=registry,ref=${CACHE_FROM},mode=max" : "",
     CACHE_FROM_BASE != "" ? "type=registry,ref=${CACHE_FROM_BASE},mode=max" : "",
+    CACHE_FROM_BASE == "" && CACHE_FROM_BASE_BRANCH != "" ? "type=registry,ref=${CACHE_FROM_BASE_BRANCH},mode=max" : "",
     CACHE_FROM_MAIN != "" ? "type=registry,ref=${CACHE_FROM_MAIN},mode=max" : "",
   ])
 }
@@ -133,6 +154,7 @@ target "_ci" {
     SCCACHE_S3_NO_CREDENTIALS = SCCACHE_S3_NO_CREDENTIALS
     VLLM_USE_PRECOMPILED      = VLLM_USE_PRECOMPILED
     VLLM_MERGE_BASE_COMMIT    = VLLM_MERGE_BASE_COMMIT
+    VLLM_KERNEL_SYMBOL_MAP    = VLLM_KERNEL_SYMBOL_MAP
   }
 }
 
@@ -145,6 +167,16 @@ target "test-ci" {
     IMAGE_TAG_LATEST,
   ])
   output = ["type=registry"]
+}
+
+# Writes the kernel symbol map produced during the test-ci build to a local
+# directory (image_build.sh uploads it as a build artifact). Same args as
+# test-ci, so every layer is a cache hit and only the scratch stage runs.
+target "kernel-symbol-map" {
+  inherits   = ["_common", "_ci"]
+  target     = "kernel-symbol-map"
+  cache-from = get_cache_from()
+  output     = ["type=local,dest=./kernel-symbol-map"]
 }
 
 target "cache-warm" {

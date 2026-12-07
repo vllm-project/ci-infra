@@ -12,6 +12,33 @@ set -eu -o pipefail
 echo "=== Installing BuildKit as standalone systemd service ==="
 
 # -----------------------------------------------------------------------------
+# Install network diagnostic tools
+# ethtool exposes the ENA driver's allowance counters
+# (bw_in/out, pps, conntrack, linklocal *_allowance_exceeded) that are otherwise
+# invisible. Their absence blocked root-causing a CI image-build network
+# incident, so bake them into the AMI. conntrack-tools and sysstat round out
+# on-box network/resource diagnosis.
+# -----------------------------------------------------------------------------
+echo "=== Installing network diagnostic tools (ethtool, conntrack-tools, sysstat) ==="
+if command -v dnf >/dev/null 2>&1; then
+  sudo dnf install -y ethtool conntrack-tools sysstat
+else
+  sudo yum install -y ethtool conntrack-tools sysstat
+fi
+ethtool --version
+
+# Older Amazon Linux 2023 cloud-init gives up when the IMDSv2 token request gets
+# an HTTP 503, boots without user-data and never starts the agent, so the
+# instance holds a scaler slot with no agent. Retrying the 503 shipped in
+# cloud-init-22.2.2-1.amzn2023.1.15. dnf is locked to the base AMI's release,
+# so take cloud-init from the latest one.
+echo "=== Upgrading cloud-init (IMDS 503 retry) ==="
+sudo dnf upgrade -y --releasever=latest cloud-init
+rpm -q cloud-init
+# grep without -q: an early exit would SIGPIPE rpm and fail under pipefail.
+rpm -q --changelog cloud-init | grep -F "Retry upon IMDS 503" >/dev/null
+
+# -----------------------------------------------------------------------------
 # Install BuildKit binary
 # Extract buildkitd from the official moby/buildkit image
 # -----------------------------------------------------------------------------
@@ -73,6 +100,16 @@ RestartSec=5
 
 # Prevent OOM killer from targeting buildkitd
 OOMScoreAdjust=-500
+
+# Yield CPU to the buildkite-agent under contention so its heartbeat is never
+# starved. Compressing the image on export (zstd) can saturate every vCPU for
+# minutes; if that starves the agent, Buildkite declares the job dead (~20 min)
+# while the export is still running. Weight-based, not a hard quota: costs
+# nothing on an idle box, and only gives the agent priority when buildkitd would
+# otherwise monopolize all cores. Agent runs in its own cgroup slice at the
+# default weight (100), so CPUWeight=25 gives it ~4:1 priority under contention.
+Nice=10
+CPUWeight=25
 
 # No timeout for long-running builds
 TimeoutStartSec=0

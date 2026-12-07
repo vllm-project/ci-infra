@@ -1,6 +1,9 @@
 from step import Step
 from constants import DeviceType
+from recorder_switches import fnrec_enabled
 import copy
+
+DOCKER_CHECKOUT_MOUNT_PATH = "/workdir"
 
 docker_plugin_template = {
     "image": "",
@@ -19,6 +22,51 @@ docker_plugin_template = {
         "/dev/shm:/dev/shm",
         "/fsx/hf_cache:/fsx/hf_cache",
         "/mnt/shared:/mnt/shared",
+    ],
+}
+
+h200_18gb_plugin_template = {
+    "image": "",
+    "always-pull": True,
+    "propagate-environment": True,
+    "environment": [
+        "VLLM_USAGE_SOURCE=ci-test",
+        "NCCL_CUMEM_HOST_ENABLE=0",
+        "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False",
+        "HF_TOKEN",
+        "HF_HOME",
+        "CODECOV_TOKEN",
+        "BUILDKITE_ANALYTICS_TOKEN",
+        "CUDA_VISIBLE_DEVICES",
+        "NVIDIA_VISIBLE_DEVICES",
+    ],
+    "volumes": [
+        "/dev/shm:/dev/shm",
+        "/mnt/vllm-ci:/mnt/vllm-ci",
+        "/dev/nvidiactl:/dev/nvidiactl",
+    ],
+}
+
+h200_35gb_plugin_template = {
+    "image": "",
+    "always-pull": True,
+    "propagate-environment": True,
+    "environment": [
+        "VLLM_USAGE_SOURCE=ci-test",
+        "NCCL_CUMEM_HOST_ENABLE=0",
+        "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False",
+        "HF_TOKEN",
+        "HF_HOME",
+        "CODECOV_TOKEN",
+        "BUILDKITE_ANALYTICS_TOKEN",
+        "CUDA_VISIBLE_DEVICES",
+        "NVIDIA_VISIBLE_DEVICES",
+    ],
+    "volumes": [
+        "/dev/shm:/dev/shm",
+        "/mnt/vllm-ci:/mnt/vllm-ci",
+        "/mnt/hf-cache-af-south1-a:/mnt/hf-cache-af-south1-a",
+        "/dev/nvidiactl:/dev/nvidiactl",
     ],
 }
 
@@ -59,20 +107,87 @@ b200_plugin_template = {
     ],
 }
 
+amd_zen5_plugin_template = {
+    "image": "",
+    "always-pull": True,
+    "propagate-environment": True,
+    "environment": [
+        "VLLM_USAGE_SOURCE=ci-test",
+        "NCCL_CUMEM_HOST_ENABLE=0",
+        "HF_HOME",
+        "HF_TOKEN",
+        "CODECOV_TOKEN",
+        "BUILDKITE_ANALYTICS_TOKEN",
+    ],
+    "volumes": [
+        "/dev/shm:/dev/shm",
+        "/mnt/ci-cache:/mnt/ci-cache",
+    ],
+}
+
+
+# Arm's CPU agents: one per instance, no GPUs and no /fsx. The HF cache is the
+# buildkite-agent user's, kept across jobs so shards don't download models again.
+arm_cpu_plugin_template = {
+    "image": "",
+    "always-pull": True,
+    "propagate-environment": True,
+    "shm-size": "4g",
+    "environment": [
+        "VLLM_USAGE_SOURCE=ci-test",
+        "VLLM_CPU_KVCACHE_SPACE=16",
+        "VLLM_CPU_CI_ENV=1",
+        "HF_TOKEN",
+        "CODECOV_TOKEN",
+        "BUILDKITE_ANALYTICS_TOKEN",
+    ],
+    "volumes": [
+        "/var/lib/buildkite-agent/.cache/huggingface:/root/.cache/huggingface",
+    ],
+}
+
 
 def get_docker_plugin(step: Step, image: str):
     plugin = None
-    if step.device == DeviceType.H200:
+    if step.device == DeviceType.H200_18GB:
+        plugin = copy.deepcopy(h200_18gb_plugin_template)
+    elif step.device == DeviceType.H200_35GB:
+        plugin = copy.deepcopy(h200_35gb_plugin_template)
+    elif step.device == DeviceType.H200:
         plugin = copy.deepcopy(h200_plugin_template)
     elif step.device == DeviceType.B200:
         plugin = copy.deepcopy(b200_plugin_template)
     elif step.device == DeviceType.H100:
         plugin = copy.deepcopy(h200_plugin_template)
+    elif step.device == DeviceType.AMD_ZEN5_CPU:
+        plugin = copy.deepcopy(amd_zen5_plugin_template)
+    elif step.device == DeviceType.ARM_CPU:
+        plugin = copy.deepcopy(arm_cpu_plugin_template)
     else:
         plugin = copy.deepcopy(docker_plugin_template)
     plugin["image"] = image
 
-    if step.label == "Benchmarks" or step.mount_buildkite_agent:
+    if step.device in (DeviceType.H200_18GB, DeviceType.H200_35GB):
+        image = image.replace(
+            "public.ecr.aws",
+            "936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache",
+        )
+        plugin["image"] = image
+
+    if fnrec_enabled():
+        plugin["mount-checkout"] = True
+        plugin["workdir"] = DOCKER_CHECKOUT_MOUNT_PATH
+
+    if (
+        step.label == "Benchmarks"
+        or step.mount_buildkite_agent
+        or step.otel_tracing_enabled()
+    ):
         plugin["mount_buildkite_agent"] = True
-    # TODO: Add BUILDKITE_ANALYTICS_TOKEN and pytest addopts for fail_fast
+    if step.device in (
+        DeviceType.CPU,
+        DeviceType.CPU_SMALL,
+        DeviceType.CPU_MEDIUM,
+    ) and plugin.get("gpus"):
+        del plugin["gpus"]
     return plugin
