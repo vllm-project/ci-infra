@@ -631,7 +631,7 @@ class ShardPlugin:
                 # command actually selects tests elsewhere before succeeding.
                 expected = (
                     self.expected
-                    if self.expected is not None
+                    if self.records_expected
                     else self._expected_inventory(session.config)
                 )
                 if expected:

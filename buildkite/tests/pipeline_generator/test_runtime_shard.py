@@ -4135,6 +4135,47 @@ def test_plugin_keeps_exit_5_for_empty_selection_across_multiple_shards(tmp_path
     assert _ran(run1.stdout) == ["pkg/test_b.py::test_in_b"]
 
 
+def test_plugin_does_not_retry_failed_inventory_on_empty_recording_shard(monkeypatch):
+    """A recording shard whose _expected_inventory() failed (returned None)
+    reuses that result in pytest_sessionfinish instead of invoking a second
+    300-second collection subprocess when local selection is empty."""
+    import runtime_shard_plugin as plugin_mod
+
+    monkeypatch.setenv(plugin_mod.COVERAGE_DIR_ENV, "/tmp/unused-coverage")
+    command = {
+        "files": {"tests/pkg/test_a.py": 0, "tests/pkg/test_b.py": 1},
+        "split": {},
+        "prefix": "tests/",
+        "label": "Command (1/1)",
+        "fallback": 0,
+        "position": 0,
+    }
+    plugin = plugin_mod.ShardPlugin(command, shard=0, shards=2, step_key="k")
+    plugin.dropped_files = 1
+    calls = []
+    monkeypatch.setattr(
+        plugin, "_expected_inventory", lambda cfg: (calls.append(cfg), None)[1]
+    )
+
+    class _Cfg:
+        def getoption(self, name):
+            return False
+
+    class _Session:
+        def __init__(self):
+            self.config = _Cfg()
+            self.exitstatus = pytest.ExitCode.NO_TESTS_COLLECTED
+            self.shouldstop = False
+            self.shouldfail = False
+
+    session = _Session()
+    monkeypatch.setattr(plugin, "_write_record", lambda finished: None)
+    plugin.pytest_collection_modifyitems(session, session.config, [])
+    plugin.pytest_sessionfinish(session, pytest.ExitCode.NO_TESTS_COLLECTED)
+    assert len(calls) == 1
+    assert session.exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
+
+
 def test_plugin_spreads_unseen_cases_of_case_split_function_across_its_shards(
     tmp_path, monkeypatch
 ):
