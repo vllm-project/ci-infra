@@ -166,7 +166,13 @@ while True:
             raise
         print("GitHub API request failed (" + type(error).__name__ + ": " + str(error) + "); polling again.")
         check_runs = None
-    precommit_run = next((run for run in check_runs or [] if run["name"] == "pre-commit"), None)
+    # "run / pre-commit" is the job that runs pre-commit; "pre-commit" only
+    # relays its result from a GitHub-hosted runner, which can wait long for
+    # a runner. Read the real job, or the relay where there is no real job.
+    for name in ("run / pre-commit", "pre-commit"):
+        precommit_run = next((run for run in check_runs or [] if run["name"] == name), None)
+        if precommit_run:
+            break
     if precommit_run and precommit_run["status"] == "completed":
         conclusion = precommit_run["conclusion"]
         if conclusion == "success":
