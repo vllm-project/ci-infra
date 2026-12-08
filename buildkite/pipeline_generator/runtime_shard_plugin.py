@@ -258,6 +258,7 @@ class ShardPlugin:
         # should run: listed by a separate pytest it starts
         # (_expected_inventory), on the job's hardware, at the job's commit.
         self.records_expected = bool(self.coverage_dir) and shard == self.fallback
+        self._inventory_attempted = False
         self.expected = None
         self.planned = None  # tests kept here after collection; None if unknown
         self.collection_failed = False
@@ -358,6 +359,7 @@ class ShardPlugin:
             and not self.collection_failed
             and not config.getoption("collectonly")
         ):
+            self._inventory_attempted = True
             self.expected = self._expected_inventory(config)
         for item in items:
             file = item.nodeid.split("::")[0]
@@ -609,12 +611,12 @@ class ShardPlugin:
         if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
             if self.dropped_items:
                 session.exitstatus = pytest.ExitCode.OK
-            elif self.dropped_files and not session.config.getoption("collectonly"):
+            elif self.dropped_files and not self.collection_failed:
                 # Skipped files were never imported here; verify the full
                 # command actually selects tests elsewhere before succeeding.
                 expected = (
                     self.expected
-                    if self.records_expected
+                    if self._inventory_attempted
                     else self._expected_inventory(session.config)
                 )
                 if expected:

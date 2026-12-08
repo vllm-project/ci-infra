@@ -4134,6 +4134,28 @@ def test_plugin_keeps_exit_5_for_empty_selection_across_multiple_shards(tmp_path
     assert _ran(run0.stdout) == []
     assert _ran(run1.stdout) == ["pkg/test_b.py::test_in_b"]
 
+    # --collect-only keeps the same exit-code semantics: exit 0 on an empty
+    # shard when another shard selects tests, exit 5 when no shard does.
+    for cmd, expected_rc in (
+        (other_cmd + " --collect-only", 0),
+        (empty_cmd + " --collect-only", 5),
+    ):
+        plan_obj = {
+            "shards": 2,
+            "commands": [
+                {
+                    "args": shlex.split(cmd)[1:],
+                    "prefix": "tests/",
+                    "label": "Command (1/1)",
+                    "files": {"tests/pkg/test_a.py": 0, "tests/pkg/test_b.py": 1},
+                    "split": {},
+                    "position": 0,
+                }
+            ],
+        }
+        run = _run(tmp_path, cmd, plan_obj, 0)
+        assert run.returncode == expected_rc, (cmd, run.stdout + run.stderr)
+
 
 def test_plugin_does_not_retry_failed_inventory_on_empty_recording_shard(monkeypatch):
     """A recording shard whose _expected_inventory() failed (returned None)
