@@ -110,8 +110,10 @@ def test_rust_gate_env_vars_exist(vllm_repo):
         for c in load_pipeline_configs(vllm_repo)
         for d in c.job_dirs
     )
+    # The opt-in spelling only: since vllm#72769 the Python frontend's steps
+    # name the gate too, to pin it to 0, and those hits would absorb a loss.
     buildkite_hits = sum(
-        p.read_text().count("VLLM_USE_RUST_FRONTEND")
+        p.read_text().count("VLLM_USE_RUST_FRONTEND=1")
         for p in (vllm_repo / ".buildkite").rglob("*.yaml")
         if p.relative_to(vllm_repo).as_posix().startswith(job_dirs)
     )
@@ -120,7 +122,7 @@ def test_rust_gate_env_vars_exist(vllm_repo):
     # and a step quietly dropping the gate is the whole point of the check.
     assert not missing and buildkite_hits >= 5, drift_message(
         f"Gate vars missing from envs.py: {missing}; "
-        f"VLLM_USE_RUST_FRONTEND appears {buildkite_hits}x in live job dirs.",
+        f"VLLM_USE_RUST_FRONTEND=1 appears {buildkite_hits}x in live job dirs.",
         "Steps that opt into the rust frontend are found by these names; "
         "without them a rust change stops selecting the e2e suites that "
         "exist to catch rust regressions.",
