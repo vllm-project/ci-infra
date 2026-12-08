@@ -1,8 +1,9 @@
 from buildkite_step import BuildkiteCommandStep, BuildkiteGroupStep
 
 PENDING_AND_RESULT = (
-    'step.state == "waiting_for_dependencies" || step.state == "finished"'
-    ' || step.state == "canceled"'
+    '(step.state == "waiting_for_dependencies" && build.pull_request.id != null)'
+    ' || step.state == "finished" || step.state == "canceled"'
+    ' || step.outcome == "errored"'
 )
 
 

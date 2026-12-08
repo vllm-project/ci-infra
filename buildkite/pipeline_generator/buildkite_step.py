@@ -274,15 +274,16 @@ def _get_timeout_in_minutes(
 
 
 # Each step gets its own GitHub commit status next to the build's. Buildkite
-# posts a step-level status per step, its parallel jobs folded. The condition
-# keeps two of its writes: pending when the step is uploaded (state
-# waiting_for_dependencies, even without depends_on), so queued steps show, and
-# the result when it finishes or is canceled (a soft fail posts success "Soft
-# failed"), so a step that runs or is canceled doesn't stay pending. A step
-# whose dependency failed gets no further write: it stays pending until the
-# dependency is retried and the step runs. It drops the "Started..." write on
-# running, keeping two requests per step for GitHub's hourly limit. A retry
-# that passes turns a red status green.
+# posts a step-level status per step, its parallel jobs folded. On PR builds
+# the condition keeps pending when the step is uploaded (state
+# waiting_for_dependencies, even without depends_on), so queued steps show;
+# non-PR builds (main, nightly) skip pending to avoid large upload bursts.
+# Every build posts the result on finished, canceled, or errored (a soft fail
+# posts success "Soft failed"), so a step that runs, errors, or is canceled
+# doesn't stay pending. A step whose dependency failed gets no further write:
+# it stays pending on a PR until the dependency is retried and the step runs.
+# Dropping the "Started..." write on running keeps at most two requests per
+# step. A retry that passes turns a red status green.
 STEP_STATUS_PREFIX = "ci/step: "
 
 
@@ -310,16 +311,18 @@ class BuildkiteCommandStep(BaseModel):
 
     @computed_field
     def notify(self) -> List[Dict[str, Any]]:
-        """The step's pending and result status, named by its label as written,
-        so after " Shard %N/%t" is added; GitHub doesn't render Buildkite's
-        emoji."""
+        """The step's pending (PR builds) and result status, named by its label
+        as written, so after " Shard %N/%t" is added; GitHub doesn't render
+        Buildkite's emoji."""
         name = plain_label(self.label)
         return [
             {
                 "github_commit_status": {"context": STEP_STATUS_PREFIX + name},
                 "if": (
-                    'step.state == "waiting_for_dependencies"'
+                    '(step.state == "waiting_for_dependencies"'
+                    " && build.pull_request.id != null)"
                     ' || step.state == "finished" || step.state == "canceled"'
+                    ' || step.outcome == "errored"'
                 ),
             }
         ]
