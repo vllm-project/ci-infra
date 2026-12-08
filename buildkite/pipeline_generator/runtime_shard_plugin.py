@@ -214,10 +214,28 @@ def _stop_inventory_process(process):
             stream.close()
 
 
+class _SkippedFile(pytest.File):
+    """Empty collector so explicitly named test files planned for other shards
+    are never imported on non-owning shards."""
+
+    def collect(self):
+        return []
+
+
 class ShardPlugin:
     def __init__(self, command, shard, shards, step_key=None):
         self.files = command["files"]  # file from rootdir -> its shard
-        self.split = command["split"]  # file -> {"shards", "assign"}
+        self.split = command["split"]  # file -> {"shards", "functions"?, "cases"?}
+        self._case_fn_shards = {}
+        for split_file, split_info in self.split.items():
+            cases = split_info.get("cases")
+            if cases:
+                by_fn = {}
+                for nodeid, target_shard in cases.items():
+                    by_fn.setdefault(nodeid.split("[")[0], set()).add(target_shard)
+                self._case_fn_shards[split_file] = {
+                    fn: sorted(fn_shards) for fn, fn_shards in by_fn.items()
+                }
         self.prefix = command["prefix"]
         self.label = command["label"]
         self.fallback = command.get("fallback", 0)
@@ -229,7 +247,8 @@ class ShardPlugin:
         self.unplanned = []
         self.elsewhere = {}  # other shard -> its tests collected here
         self.elsewhere_files = {}  # other shard -> its files not collected here
-        self.dropped = 0
+        self.dropped_items = 0
+        self.dropped_files = 0
         self.current = None
         self.expanded = False
         self.step_key = step_key
@@ -239,37 +258,93 @@ class ShardPlugin:
         # should run: listed by a separate pytest it starts
         # (_expected_inventory), on the job's hardware, at the job's commit.
         self.records_expected = bool(self.coverage_dir) and shard == self.fallback
+        self._inventory_attempted = False
         self.expected = None
         self.planned = None  # tests kept here after collection; None if unknown
         self.collection_failed = False
         self.ran = set()  # the tests pytest reported on here
+        self._node_target_paths = None
+
+    def _is_node_selected(self, module_path, config):
+        """Whether `module_path` is targeted by a positional `file::node`
+        argument (ignoring `--deselect` and other options, which pytest keeps
+        out of `config.args`)."""
+        if self._node_target_paths is None:
+            base = str(config.invocation_params.dir)
+            targets = set()
+            for arg in getattr(config, "args", ()):
+                text = str(arg)
+                if "::" in text:
+                    path_part = text.split("::", 1)[0]
+                    if path_part:
+                        targets.add(os.path.realpath(os.path.join(base, path_part)))
+            self._node_target_paths = targets
+        return os.path.realpath(str(module_path)) in self._node_target_paths
+
+    def _skip_foreign_file(self, path, config):
+        """Record and return True if `path` belongs solely to other shards."""
+        relative = os.path.relpath(str(path), str(config.rootpath))
+        key = relative.replace(os.sep, "/")
+        shard = self.files.get(key)
+        if shard is not None and shard != self.shard:
+            owners = [shard]
+        else:
+            split = self.split.get(key)
+            if split is None:
+                return False
+            split_shards = split["shards"]
+            split_owners = (
+                split_shards.values()
+                if isinstance(split_shards, dict)
+                else split_shards
+            )
+            if self.shard in split_owners:
+                return False
+            owners = sorted(set(split_owners))
+        self.dropped_files += 1
+        for owner in owners:
+            self.elsewhere_files.setdefault(owner, set()).add(relative)
+        return True
 
     def pytest_ignore_collect(self, collection_path, config):
-        """A file planned whole for another shard isn't even imported. The
-        inventory uses an isolated pytest, so the live shard does not import
-        other shards' files to build that list."""
-        relative = os.path.relpath(str(collection_path), str(config.rootpath))
-        shard = self.files.get(relative.replace(os.sep, "/"))
-        if shard is not None and shard != self.shard:
-            self.dropped += 1
-            self.elsewhere_files.setdefault(shard, set()).add(relative)
-            return True
+        """A file planned whole for another shard, or split across shards that
+        do not include this shard, isn't even imported. The inventory uses an
+        isolated pytest, so the live shard does not import other shards' files
+        to build that list."""
+        return True if self._skip_foreign_file(collection_path, config) else None
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_pycollect_makemodule(self, module_path, parent):
+        """Pytest skips pytest_ignore_collect for explicitly named file args
+        (`pytest a.py b.py`); return an empty collector so non-owning shards
+        never import the file there either, except when this specific module
+        is targeted by a positional `file::node` selection."""
+        if self._is_node_selected(module_path, parent.config):
+            return None
+        if self._skip_foreign_file(module_path, parent.config):
+            return _SkippedFile.from_parent(parent, path=module_path)
         return None
 
     def _owner(self, item, file):
         """The shard of one collected test."""
         if file in self.split:
             split = self.split[file]
-            part = split["assign"].get(item.nodeid)
-            if part is None:  # a test main hasn't timed: its function's part
-                function = item.nodeid.split("[")[0]
-                for nodeid, known in split["assign"].items():
-                    if nodeid.split("[")[0] == function:
-                        part = known
-                        break
-            if part is None:  # a new function: a part by its name, cases together
-                part = zlib.crc32(function.encode()) % len(split["shards"])
-            return split["shards"][str(part)]
+            if "assign" in split:
+                return _legacy_owner(split, item.nodeid)
+            cases = split.get("cases")
+            if cases and item.nodeid in cases:
+                return cases[item.nodeid]
+            function = item.nodeid.split("[")[0]
+            functions = split.get("functions")
+            if functions and function in functions:
+                return functions[function]
+            # Unseen test in a PR: spread new cases of a case-split function
+            # across that function's shards; keep a new function's cases together.
+            fn_shards = self._case_fn_shards.get(file, {}).get(function)
+            if fn_shards:
+                return fn_shards[zlib.crc32(item.nodeid.encode()) % len(fn_shards)]
+            file_shards = split["shards"]
+            return file_shards[zlib.crc32(function.encode()) % len(file_shards)]
         if file in self.files:
             return self.files[file]
         if file not in self.unplanned:
@@ -284,6 +359,7 @@ class ShardPlugin:
             and not self.collection_failed
             and not config.getoption("collectonly")
         ):
+            self._inventory_attempted = True
             self.expected = self._expected_inventory(config)
         for item in items:
             file = item.nodeid.split("::")[0]
@@ -296,7 +372,7 @@ class ShardPlugin:
                 drop.append(item)
                 self.elsewhere[owner] = self.elsewhere.get(owner, 0) + 1
         if drop:
-            self.dropped += len(drop)
+            self.dropped_items += len(drop)
             config.hook.pytest_deselected(items=drop)
             items[:] = keep
         if not self.collection_failed:
@@ -532,14 +608,39 @@ class ShardPlugin:
     def pytest_sessionfinish(self, session, exitstatus):
         # Every test of the command went to other shards: nothing to run here
         # is not a failure. A command that collects nothing at all still is.
-        if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and self.dropped:
-            session.exitstatus = pytest.ExitCode.OK
+        if exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
+            if self.dropped_items:
+                session.exitstatus = pytest.ExitCode.OK
+            elif self.dropped_files and not self.collection_failed:
+                # Skipped files were never imported here; verify the full
+                # command actually selects tests elsewhere before succeeding.
+                expected = (
+                    self.expected
+                    if self._inventory_attempted
+                    else self._expected_inventory(session.config)
+                )
+                if expected:
+                    session.exitstatus = pytest.ExitCode.OK
         # -x, --maxfail or a Ctrl-C stopped the run: tests here may not have run.
         stopped = session.shouldstop or session.shouldfail or exitstatus in (
             pytest.ExitCode.INTERRUPTED,
             pytest.ExitCode.INTERNAL_ERROR,
         )
         self._write_record(finished=not stopped)
+
+
+def _legacy_owner(split, nodeid):
+    """Shard owner under the legacy part-based `assign` split format."""
+    part = split["assign"].get(nodeid)
+    if part is None:
+        function = nodeid.split("[")[0]
+        for known_nodeid, known_part in split["assign"].items():
+            if known_nodeid.split("[")[0] == function:
+                part = known_part
+                break
+    if part is None:
+        part = zlib.crc32(function.encode()) % len(split["shards"])
+    return split["shards"][str(part)]
 
 
 def _plural(count, noun):

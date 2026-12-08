@@ -419,21 +419,23 @@ def test_plan_splits_a_file_over_the_budget_by_test_function():
     assert result["shards"] == 2 and result["estimates"] == [1000, 1000]
     assert result["oversizedFiles"] == ["tests/big.py"]
     split = result["commands"][0]["split"]["tests/big.py"]
-    assign = {n.split("::")[1]: p for n, p in split["assign"].items()}
-    # A function's cases share setup that main paid once: they stay together.
-    assert assign["test_a[1]"] == assign["test_a[2]"] != assign["test_b"]
-    assert assign["test_b"] == assign["test_c"]
-    assert sorted(split["shards"].values()) == [0, 1]
+    functions = {n.split("::")[1]: s for n, s in split["functions"].items()}
+    # A function's cases share setup that main paid once: intact functions carry
+    # one function entry rather than repeating every parametrized case ID.
+    assert "cases" not in split
+    assert functions["test_a"] != functions["test_b"]
+    assert functions["test_b"] == functions["test_c"]
+    assert split["shards"] == [0, 1]
     assert result["commands"][0]["files"] == {}
 
 
 def test_plan_cuts_a_function_over_the_budget_by_case():
-    # Two of these cases together are over the budget, so each is its own part.
+    # Two of these cases together are over the budget, so each gets its own shard.
     cases = {f"test_x[{i}]": 700 for i in range(3)}
     timings = _with_tests(_timings(TESTS[0], {"big.py": 2100}), "big.py", cases)
     result = rs.plan(_commands(TESTS[0], ["big.py"]), timings)
-    assign = result["commands"][0]["split"]["tests/big.py"]["assign"]
-    assert len(set(assign.values())) == 3 and result["shards"] == 3
+    split = result["commands"][0]["split"]["tests/big.py"]
+    assert len(set(split["cases"].values())) == 3 and result["shards"] == 3
     assert not result["overBudget"]
 
 
@@ -449,7 +451,7 @@ def test_plan_cuts_a_file_into_parts_that_each_fit():
     )
     result = rs.plan(_commands(TESTS[0], ["big.py", "mm.py", *small]), timings)
     split = result["commands"][0]["split"]["tests/big.py"]
-    assert len(set(split["assign"].values())) == len(split["shards"]) == 4  # a part per case
+    assert len(set(split["cases"].values())) == len(split["shards"]) == 4  # a shard per case
     assert not result["overBudget"] and result["shards"] == 5
 
 
@@ -1313,9 +1315,9 @@ def test_fetch_timings_sends_the_queue(monkeypatch):
     monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
     assert rs.fetch_timings("amd-k", AgentQueue.AMD_MI325_1) is None
     assert "stepKey=amd-k" in urls[0] and "queue=amd_mi325_1" in urls[0]
-    # Per-test times for any file a shard's tests could fail to hold: the
-    # budget less the most setup charged, 16 min.
-    assert "testsOverMs=960000" in urls[0]
+    # Per-test times for files over the 5-minute timing cutoff so medium
+    # straggler files can be cracked without fetching tiny files' cases.
+    assert "testsOverMs=300000" in urls[0]
 
 
 class _Response(io.BytesIO):
@@ -1806,7 +1808,7 @@ def test_a_shard_opens_a_log_group_per_file(tmp_path):
     assert run.returncode == 0, run.stdout
     assert (
         "runtime-shard: shard 1/2 runs none of this command's tests; "
-        "they run in shard 2 (1 test)"
+        "they run in shard 2 (1 file)"
     ) in run.stdout
     assert _run(tmp_path, two, plan, 1).returncode == 0
     # But a command that selects nothing at all still fails, as it would alone.
@@ -3339,3 +3341,1128 @@ def test_coverage_job_embeds_and_decodes_the_generator_script(
     namespace = {"__name__": "embedded_coverage"}
     exec(command[-1], namespace)
     assert callable(namespace["main"])
+
+
+# Unified bottleneck-cracking planner and compact plugin format.
+
+
+def test_plan_packs_cracked_file_globally_with_other_files_to_save_a_shard():
+    """A 26-min file + 8-min file fits in 2 shards (17 min each) when packed
+    globally, instead of 3 shards from isolated pre-cutting [13, 13, 8]."""
+    cases = {f"test_a[{i}]": 260 for i in range(6)}  # 1560 s = 26 min
+    timings = _timed(
+        _with_tests(_timings(TESTS[0], {"big.py": 1560, "small.py": 480}), "big.py", cases)
+    )
+    result = rs.plan(_commands(TESTS[0], ["big.py", "small.py"]), timings)
+    assert result["shards"] == 2
+    assert not result["overBudget"]
+    assert sorted(result["estimates"]) == [1000.0, 1040.0]
+    assert result["oversizedFiles"] == ["tests/big.py"]
+    assert "tests/small.py" in result["commands"][0]["files"]
+
+
+def test_plan_cracks_medium_file_to_reduce_shard_count():
+    """Three 11-min files need 3 shards whole, but cracking one into two
+    functions fits cleanly in 2 shards (16.5 min each)."""
+    timings = _timed(
+        _with_tests(
+            _timings(TESTS[0], {"a.py": 660, "b.py": 660, "c.py": 660}),
+            "a.py",
+            {"test_1": 330, "test_2": 330},
+        )
+    )
+    result = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), timings)
+    assert result["shards"] == 2
+    assert result["estimates"] == [990.0, 990.0]
+    assert result["oversizedFiles"] == ["tests/a.py"]
+    assert set(result["commands"][0]["files"]) == {"tests/b.py", "tests/c.py"}
+
+
+def test_plan_cracks_sub_budget_straggler_file_by_function_only():
+    """A 16.2-min file alongside two 10.8-min files cracks by function to
+    flatten the straggler without splitting any other file or listing
+    individual parametrized case IDs."""
+    ssd_cases = {
+        "test_single[0]": 240,
+        "test_single[1]": 240,
+        "test_batch[0]": 190,
+        "test_batch[1]": 190,
+        "test_chunk": 112,
+    }  # 972 s = 16.2 min
+    files = {"ssd.py": 972, "b.py": 340, "c.py": 308, "d.py": 340, "e.py": 308}
+    timings = _timed(_with_tests(_timings(TESTS[0], files), "ssd.py", ssd_cases))
+    result = rs.plan(_commands(TESTS[0], list(files)), timings)
+    assert result["shards"] == 3
+    assert max(result["estimates"]) < 820.0
+    assert result["oversizedFiles"] == ["tests/ssd.py"]
+    split = result["commands"][0]["split"]["tests/ssd.py"]
+    assert "cases" not in split
+    assert set(split["functions"]) == {
+        "tests/ssd.py::test_single",
+        "tests/ssd.py::test_batch",
+        "tests/ssd.py::test_chunk",
+    }
+
+
+def test_plan_cracks_sub_budget_function_when_it_flattens_straggler():
+    """Two-step crack (File -> Functions -> Cases) rescues a 15-min parametrized
+    function sitting on a straggler shard ([930, 600] -> [780, 750]), even when
+    cracking File -> Functions alone (930 -> 900) hasn't cleared the gate yet."""
+    cases = {
+        "test_ref[mt]": 300,
+        "test_ref[he]": 300,
+        "test_ref[gsm]": 300,
+        "test_tiny": 30,
+    }
+    files = {"dflash.py": 930, "other_a.py": 450, "other_b.py": 150}
+    timings = _timed(_with_tests(_timings(TESTS[0], files), "dflash.py", cases))
+    result = rs.plan(_commands(TESTS[0], list(files)), timings)
+    assert result["shards"] == 2
+    assert sorted(result["estimates"]) == [750.0, 780.0]
+    split = result["commands"][0]["split"]["tests/dflash.py"]
+    assert "cases" in split
+    assert len(set(split["cases"].values())) == 2
+
+
+def test_plan_skips_shard_reduction_when_it_leaves_no_headroom():
+    """Do not drop a shard from an already under-budget step if packing into
+    fewer shards squeezes a shard within SHARD_REDUCE_HEADROOM_SECONDS of the
+    budget (leaves too little slack against CI runtime variance)."""
+    # setup 60s -> budget 1080s; headroom target = 1020s. Three 700s files total
+    # 2100s -> 2 shards would need >=1050s (> 1020s), so keep 3 shards instead.
+    timings = _timed(
+        _with_tests(
+            _timings(TESTS[0], {"a.py": 700, "b.py": 700, "c.py": 700}),
+            "a.py",
+            {"test_1": 350, "test_2": 350},
+        )
+    )
+    result = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), timings)
+    assert result["shards"] == 3
+    assert result["commands"][0]["split"] == {}
+
+
+def test_plan_skips_cracking_for_small_imbalance():
+    """When shards are already under budget and within the minimum gain gate,
+    leave files whole instead of paying duplicate file imports and fixtures."""
+    cases = {"test_a": 480, "test_b": 480}
+    files = {"a.py": 960, "b.py": 910}
+    timings = _timed(_with_tests(_timings(TESTS[0], files), "a.py", cases))
+    result = rs.plan(_commands(TESTS[0], list(files)), timings)
+    assert result["shards"] == 2
+    assert result["commands"][0]["split"] == {}
+    assert result["oversizedFiles"] == []
+
+
+def test_plan_keeps_single_shard_steps_untouched():
+    cases = {"test_a": 300, "test_b": 300}
+    timings = _timed(_with_tests(_timings(TESTS[0], {"a.py": 600}), "a.py", cases))
+    result = rs.plan(_commands(TESTS[0], ["a.py"]), timings)
+    assert result["shards"] == 1
+    assert result["commands"][0]["split"] == {}
+
+
+def test_plan_caps_file_scatter_on_high_shard_step():
+    """A cracked file with 100 small cases on an 8-shard step stays within its
+    fan-out cap instead of scattering across all 8 shards."""
+    many_cases = {f"test_x[{i:03}]": 10 for i in range(100)}  # 1000 s
+    files = {"scatter.py": 1000, **{f"f{i}.py": 650 for i in range(7)}}
+    timings = _timed(_with_tests(_timings(TESTS[0], files), "scatter.py", many_cases))
+    result = rs.plan(_commands(TESTS[0], list(files)), timings)
+    assert not result["overBudget"]
+    if "tests/scatter.py" in result["commands"][0]["split"]:
+        shards_used = result["commands"][0]["split"]["tests/scatter.py"]["shards"]
+        assert len(shards_used) <= 3
+
+
+def test_plan_uses_function_entries_without_case_ids_when_functions_stay_intact():
+    """Splitting a 200-case file by its 4 intact functions writes 4 function
+    entries instead of 200 individual case IDs."""
+    cases = {f"test_fn{fn}[{i:02}]": 10 for fn in range(4) for i in range(50)}
+    timings = _with_tests(_timings(TESTS[0], {"big.py": 2000}), "big.py", cases)
+    result = rs.plan(_commands(TESTS[0], ["big.py"]), timings)
+    split = result["commands"][0]["split"]["tests/big.py"]
+    assert "cases" not in split
+    assert len(split["functions"]) == 4
+    assert len(rs.pack(result["commands"])) < 512
+
+
+def test_plan_enforces_packed_size_cap_without_crashing(monkeypatch):
+    """When cracking a large file would exceed MAX_PACKED_PLAN_BYTES, the
+    planner rejects that crack and emits a valid coarser plan within budget."""
+    cases = {f"test_x[case_with_long_name_{i:04}]": 20 for i in range(100)}
+    timings = _with_tests(_timings(TESTS[0], {"big.py": 2000}), "big.py", cases)
+    monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", 120)
+    result = rs.plan(_commands(TESTS[0], ["big.py"]), timings)
+    assert result["shards"] == 1
+    assert result["commands"][0]["split"] == {}
+
+
+def test_plan_does_not_spawn_empty_shards_for_unexact_lone_long_test():
+    """When command timings fall back to file-only matching (exact=False) and
+    one function alone exceeds the budget alongside tiny sibling functions, do
+    not climb to MAX_NUMBER_OF_SHARDS creating empty shards."""
+    tests = {
+        "test_long": 1170,
+        "test_mid": 940,
+        "test_other": 600,
+        **{f"test_tiny_{i}": 1 for i in range(9)},
+    }
+    timings = _timed(
+        _with_tests(_timings("pytest -v old_cmd.py", {"big.py": 2719}), "big.py", tests)
+    )
+    result = rs.plan(_commands("pytest -v new_cmd.py", ["big.py"]), timings)
+    assert result["shards"] == 3
+    assert result["overBudget"]
+    assert all(est > 0 for est in result["estimates"])
+
+
+def test_plan_reports_single_case_long_test_name_without_splitting():
+    """An oversized file with only one timed test case cannot be cracked and
+    names that exact test case in `longTest`."""
+    timings = _timed(
+        _with_tests(_timings(TESTS[0], {"only.py": 1200}), "only.py", {"test_only": 1200})
+    )
+    result = rs.plan(_commands(TESTS[0], ["only.py"]), timings)
+    assert result["shards"] == 1
+    assert result["overBudget"]
+    assert result["commands"][0]["split"] == {}
+    assert result["longTest"] == {"name": "tests/only.py::test_only", "seconds": 1200.0}
+
+
+def test_plan_collapses_cracked_function_cases_that_land_on_same_shard():
+    """When all cases of a cracked function end up on the same shard, the
+    serialized plan stores one intact `functions` entry instead of per-case IDs."""
+    # a.py has 1 function split across shards, plus fn_same whose cases stay together.
+    units = [
+        rs._Unit(0, "tests/big.py", "case", "tests/big.py::test_split[0]", 400.0, None),
+        rs._Unit(0, "tests/big.py", "case", "tests/big.py::test_split[1]", 400.0, None),
+        rs._Unit(0, "tests/big.py", "case", "tests/big.py::test_same[0]", 100.0, None),
+        rs._Unit(0, "tests/big.py", "case", "tests/big.py::test_same[1]", 100.0, None),
+    ]
+    planned, oversized, extra = rs._serialize_commands(units, [0, 1, 0, 0], 1)
+    assert oversized == ["tests/big.py"]
+    assert extra == 1
+    split = planned[0]["split"]["tests/big.py"]
+    assert split["shards"] == [0, 1]
+    assert split["functions"] == {"tests/big.py::test_same": 0}
+    assert split["cases"] == {
+        "tests/big.py::test_split[0]": 0,
+        "tests/big.py::test_split[1]": 1,
+    }
+
+
+def test_plan_respects_exact_balance_gain_plus_split_penalty_boundary():
+    """For an under-budget step adding 1 extra file-shard, cracking requires
+    max_load gain >= BALANCE_MIN_GAIN_SECONDS + SPLIT_EXTRA_SHARD_PENALTY_SECONDS (85s)."""
+    # Whole files: [900, 730] -> cracking a.py into [450, 450] + 730? Better:
+    # Whole: a.py=900 (two functions 450, 450), b.py=365, c.py=365 -> [900, 730].
+    # Cracked: [450, 450, 365, 365] -> [815, 815]: gain = 900 - 815 = 85s (exact!).
+    timings_pass = _timed(
+        _with_tests(
+            _timings(TESTS[0], {"a.py": 900, "b.py": 365, "c.py": 365}),
+            "a.py",
+            {"test_1": 450, "test_2": 450},
+        )
+    )
+    res_pass = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), timings_pass)
+    assert res_pass["shards"] == 2
+    assert res_pass["estimates"] == [815.0, 815.0]
+    assert res_pass["oversizedFiles"] == ["tests/a.py"]
+
+    # Gain = 84s (< 85s): b.py=366, c.py=366 -> [900, 732] vs [816, 816]: rejected.
+    timings_skip = _timed(
+        _with_tests(
+            _timings(TESTS[0], {"a.py": 900, "b.py": 366, "c.py": 366}),
+            "a.py",
+            {"test_1": 450, "test_2": 450},
+        )
+    )
+    res_skip = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), timings_skip)
+    assert res_skip["shards"] == 2
+    assert res_skip["commands"][0]["split"] == {}
+
+
+def test_plan_respects_exact_shard_reduce_headroom_boundary():
+    """With setup 60s (budget 1080s, headroom 60s -> target 1020s): reducing
+    3 -> 2 shards at 1020s is accepted, while 1021s stays at 3 shards."""
+    # [680, 680, 680] -> 2 shards [1020, 1020] (exact boundary -> accepted).
+    t_ok = _timed(
+        _with_tests(
+            _timings(TESTS[0], {"a.py": 680, "b.py": 680, "c.py": 680}),
+            "a.py",
+            {"test_1": 340, "test_2": 340},
+        )
+    )
+    res_ok = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), t_ok)
+    assert res_ok["shards"] == 2 and res_ok["estimates"] == [1020.0, 1020.0]
+
+    # [680, 681, 681] -> 2 shards [1021, 1021] (1s over headroom -> stays 3).
+    t_no = _timed(
+        _with_tests(
+            _timings(TESTS[0], {"a.py": 680, "b.py": 681, "c.py": 681}),
+            "a.py",
+            {"test_1": 340, "test_2": 340},
+        )
+    )
+    res_no = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), t_no)
+    assert res_no["shards"] == 3 and res_no["commands"][0]["split"] == {}
+
+
+def test_plan_cracks_non_slowest_file_when_slowest_trial_shard_is_indivisible():
+    """When trying to fit into fewer shards and the trial slowest shard holds
+    only indivisible files, fall back to cracking a splittable file elsewhere."""
+    # Trial 2-shard pack of [720, 660, 600] puts 660+600=1260 on shard 1 (both
+    # indivisible!) and 720 (splittable into 4x180) on shard 0. Cracking 720
+    # packs into 2 shards [1020, 960] <= headroom 1020s!
+    timings = _timed(
+        _with_tests(
+            _timings(TESTS[0], {"a.py": 720, "b.py": 660, "c.py": 600}),
+            "a.py",
+            {f"test_a[{i}]": 180 for i in range(4)},
+        )
+    )
+    result = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), timings)
+    assert result["shards"] == 2
+    assert not result["overBudget"]
+    assert max(result["estimates"]) <= 1020.0
+
+
+def test_plan_skips_oversized_plan_crack_and_continues_with_smaller_file(monkeypatch):
+    """If cracking one file would exceed MAX_PACKED_PLAN_BYTES, block only that
+    file and still crack a smaller file that fits under the cap."""
+    huge_cases = {f"test_huge[long_case_name_{i:04}]": 6.6 for i in range(100)}  # 660s
+    small_cases = {"test_1": 310, "test_2": 310}  # 620s
+    timings = _timed(
+        _with_tests(
+            _with_tests(
+                _timings(TESTS[0], {"other.py": 680, "huge.py": 660, "small.py": 620}),
+                "huge.py",
+                huge_cases,
+            ),
+            "small.py",
+            small_cases,
+        )
+    )
+    # Cap sits between the complete env size of splitting small.py (~350B) and
+    # cracking huge.py's 100 cases (~1100B): huge.py is blocked, small.py cracks.
+    monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", 500)
+    result = rs.plan(_commands(TESTS[0], ["other.py", "huge.py", "small.py"]), timings)
+    assert result["shards"] == 2
+    assert result["estimates"] == [990.0, 970.0]
+    assert "tests/huge.py" in result["commands"][0]["files"]
+    assert "tests/small.py" in result["commands"][0]["split"]
+
+
+def test_plan_cracks_known_oversized_functions_past_untimed_file():
+    """An untimed (guessed) file sitting alone on the slowest shard must not
+    stop two-stage cracking of known oversized functions in another file."""
+    cases = {
+        **{f"test_a[{i}]": 600 for i in range(3)},
+        **{f"test_b[{i}]": 600 for i in range(3)},
+    }
+    timings = _timed(_with_tests(_timings(TESTS[0], {"big.py": 3600}), "big.py", cases))
+    result = rs.plan(_commands(TESTS[0], ["big.py", "new.py"]), timings)
+    assert result["unknownFiles"] == ["tests/new.py"]
+    assert result["shards"] == 7
+    assert sorted(result["estimates"]) == [600.0] * 6 + [3600.0]
+
+
+def test_plan_step_size_guard_checks_complete_env_payload_including_whole_files(
+    tmp_path, monkeypatch
+):
+    """The 96 KiB cap measures the complete RUNTIME_SHARD_PLAN env value
+    (including args, metadata, and outer envelope) and also catches whole-file
+    multi-shard plans by falling back cleanly to one job."""
+    _project(
+        tmp_path,
+        {
+            "test_a.py": "def test_1(): pass\ndef test_2(): pass\n",
+            "test_b.py": "def test_1(): pass\n",
+        },
+    )
+    command = "pytest -v -s test_a.py test_b.py"
+    timings = _timed(
+        _with_tests(
+            _timings(command, {"test_a.py": 1500, "test_b.py": 200}),
+            "test_a.py",
+            {"test_1": 750, "test_2": 750},
+        )
+    )
+    monkeypatch.setattr(rs, "fetch_timings", lambda key, queue: timings)
+    # First measure the exact full env value of the split plan.
+    full_res, _ = rs.plan_step(
+        "step-key", [command], "/vllm-workspace/tests", str(tmp_path), AgentQueue.H200
+    )
+    assert full_res["shards"] == 2
+    full_env = {
+        "shards": full_res["shards"],
+        "commands": full_res["commands"],
+        "key": "step-key",
+    }
+    split_env_bytes = len(rs.pack(full_env))
+
+    # Set the cap 1 byte below the complete env value: even though pack(planned)
+    # alone is smaller, the guard must reject splitting AND keep the emitted env
+    # strictly within the cap (here falling back to 1 job).
+    monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", split_env_bytes - 1)
+    capped_res, summary_text = rs.plan_step(
+        "step-key", [command], "/vllm-workspace/tests", str(tmp_path), AgentQueue.H200
+    )
+    if capped_res is not None and capped_res["shards"] >= 2:
+        emitted = {
+            "shards": capped_res["shards"],
+            "commands": capped_res["commands"],
+            "key": "step-key",
+        }
+        assert len(rs.pack(emitted)) <= split_env_bytes - 1
+    else:
+        assert capped_res is None or capped_res["shards"] == 1
+
+    # Whole-file multi-shard plan exceeding the cap falls back to None (1 job).
+    whole_timings = _timed(_timings(command, {"test_a.py": 900, "test_b.py": 900}))
+    monkeypatch.setattr(rs, "fetch_timings", lambda key, queue: whole_timings)
+    monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", 100)
+    fallback_res, fallback_text = rs.plan_step(
+        "step-key", [command], "/vllm-workspace/tests", str(tmp_path), AgentQueue.H200
+    )
+    assert fallback_res is None
+    assert "over the 100-byte limit" in fallback_text
+
+
+def test_collapsed_split_restores_whole_file_duration_instead_of_dropping_shard():
+    """When per-test p80 sums understate a file's own duration and cracking
+    collapses all children onto one shard, the planner restores the whole-file
+    duration and repacks rather than dropping a shard on the understated sum."""
+    cmd = "pytest -v suite"
+    commands = [
+        {"command": cmd, "files": ["tests/a.py", "tests/b.py"], "selected": []}
+    ]
+    timings = _with_tests(
+        _timings(cmd, {"a.py": 1000, "b.py": 200}),
+        "a.py",
+        {f"test_{i}": 50 for i in range(10)},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 2
+    assert sorted(result["estimates"]) == [200.0, 1000.0]
+    assert result["commands"][0]["split"] == {}
+    assert not result["overBudget"]
+
+
+def test_indivisible_longest_test_still_allows_shard_reduction():
+    """When one indivisible timed file fixes the finish time past the budget,
+    the planner still cracks another splittable file to reduce shard count at
+    that same finish time."""
+    cmd = "pytest -v suite"
+    commands = [
+        {
+            "command": cmd,
+            "files": ["tests/a.py", "tests/b.py", "tests/c.py", "tests/d.py"],
+            "selected": [],
+        }
+    ]
+    timings = _with_tests(
+        _timings(cmd, {"a.py": 2000, "b.py": 1500, "c.py": 1200, "d.py": 1000}),
+        "b.py",
+        {"test_f1": 800, "test_f2": 600, "test_f3": 100},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 3
+    assert max(result["estimates"]) == 2000.0
+    assert sorted(result["estimates"]) == [1800.0, 1900.0, 2000.0]
+    assert "tests/b.py" in result["commands"][0]["split"]
+
+
+def test_collapsed_intermediate_function_split_still_cracks_function_cases():
+    """When cracking a file into functions collapses onto one shard, the planner
+    still explores cracking that file's parametrized functions into cases when
+    case splitting achieves a valid shard reduction."""
+    cmd = "pytest -v suite"
+    commands = [
+        {
+            "command": cmd,
+            "files": ["tests/a.py", "tests/b.py", "tests/c.py"],
+            "selected": [],
+        }
+    ]
+    timings = _with_tests(
+        _timings(cmd, {"a.py": 660, "b.py": 660, "c.py": 660}),
+        "a.py",
+        {"test_big[0]": 300, "test_big[1]": 300, "test_small": 60},
+    )
+    timings["setupMs"] = 60_000
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 2
+    assert sorted(result["estimates"]) == [960.0, 1020.0]
+    assert not result["overBudget"]
+    assert "tests/a.py" in result["commands"][0]["split"]
+    assert set(result["commands"][0]["split"]["tests/a.py"]["cases"]) == {
+        "tests/a.py::test_big[0]",
+        "tests/a.py::test_big[1]",
+    }
+
+
+def test_temporary_collapse_of_one_file_does_not_lose_remaining_splits():
+    """When cracking multiple oversized files causes one file to temporarily
+    collapse onto a single shard, preserving the raw cracked search state lets
+    the remaining oversized functions continue cracking until all shards fit."""
+    cmd = "pytest -v suite"
+    commands = [
+        {
+            "command": cmd,
+            "files": ["tests/a.py", "tests/b.py", "tests/c.py"],
+            "selected": [],
+        }
+    ]
+    timings = _timings(cmd, {"a.py": 2200, "b.py": 2700, "c.py": 2100})
+    timings = _with_tests(
+        timings,
+        "a.py",
+        {"test_a1[0]": 200, "test_a1[1]": 400, "test_a2[0]": 300, "test_a2[1]": 200},
+    )
+    timings = _with_tests(
+        timings,
+        "b.py",
+        {"test_b1[0]": 500, "test_b1[1]": 100, "test_b2[0]": 700, "test_b2[1]": 500},
+    )
+    timings = _with_tests(
+        timings,
+        "c.py",
+        {"test_c1[0]": 600, "test_c1[1]": 100, "test_c2[0]": 800, "test_c2[1]": 600},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 5
+    assert not result["overBudget"]
+    assert max(result["estimates"]) <= rs.MAX_SHARD_SECONDS
+    assert set(result["commands"][0]["split"]) == {
+        "tests/a.py",
+        "tests/b.py",
+        "tests/c.py",
+    }
+
+
+def test_swap_repair_keeps_shard_cap_plan_under_budget():
+    """At the 10-shard cap, bounded 1-for-1 swap repair rearranges existing
+    units when greedy LPT alone leaves one shard over budget."""
+    cmd = "pytest -v suite"
+    files = (
+        [f"tests/big_{i}.py" for i in range(7)]
+        + ["tests/split_fn.py", "tests/split_cases.py", "tests/small_300.py", "tests/small_200.py"]
+    )
+    commands = [{"command": cmd, "files": files, "selected": []}]
+    file_secs = {f"big_{i}.py": 1100 for i in range(7)}
+    file_secs.update(
+        {
+            "split_fn.py": 1300,
+            "split_cases.py": 1400,
+            "small_300.py": 300,
+            "small_200.py": 200,
+        }
+    )
+    timings = _timings(cmd, file_secs)
+    timings = _with_tests(
+        timings,
+        "split_fn.py",
+        {"test_f1": 700, "test_f2": 600},
+    )
+    timings = _with_tests(
+        timings,
+        "split_cases.py",
+        {"test_p[0]": 500, "test_p[1]": 500, "test_p[2]": 400},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 10
+    assert not result["overBudget"]
+    assert max(result["estimates"]) <= 1100.0
+
+
+def test_cap_repair_uses_best_fit_decreasing_when_swaps_stall():
+    """At the 10-shard cap, Best-Fit Decreasing repair brings a step under
+    budget even when greedy LPT + 1-for-1 swaps stall at a local optimum."""
+    cmd = "pytest -v suite"
+    files = [f"tests/big_{i}.py" for i in range(5)] + ["tests/a.py", "tests/b.py"]
+    commands = [{"command": cmd, "files": files, "selected": []}]
+    file_secs = {f"big_{i}.py": 1100 for i in range(5)}
+    file_secs.update({"a.py": 3000, "b.py": 2000})
+    timings = _timings(cmd, file_secs)
+    timings = _with_tests(
+        timings,
+        "a.py",
+        {
+            "test_p[0]": 300,
+            "test_p[1]": 400,
+            "test_p[2]": 400,
+            "test_p[3]": 900,
+            "test_p[4]": 700,
+            "test_other": 300,
+        },
+    )
+    timings = _with_tests(
+        timings,
+        "b.py",
+        {"test_q[0]": 500, "test_q[1]": 900, "test_q[2]": 600},
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 10
+    assert not result["overBudget"]
+    assert max(result["estimates"]) <= 1100.0
+
+
+def test_whole_file_packing_preserves_shard_reduce_headroom():
+    """Below the shard cap, whole-file packing must not silently drop a shard
+    below SHARD_REDUCE_HEADROOM_SECONDS via swap repair."""
+    cmd = "pytest -v suite"
+    files = [f"tests/f{i}.py" for i in range(5)]
+    commands = [{"command": cmd, "files": files, "selected": []}]
+    timings = _timings(
+        cmd, {"f0.py": 580, "f1.py": 480, "f2.py": 400, "f3.py": 300, "f4.py": 300}
+    )
+    timings["setupMs"] = 60_000
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 3
+    assert max(result["estimates"]) <= 780.0
+    assert not result["overBudget"]
+
+
+def test_balanced_temporary_collapse_does_not_stop_over_budget_search():
+    """When a temporary collapsed state looks balanced under budget while the
+    restored best plan is still over budget, the planner keeps cracking
+    remaining splittable units until the restored plan fits."""
+    cmd = "pytest -v suite"
+    commands = [
+        {"command": cmd, "files": ["tests/a.py", "tests/b.py"], "selected": []}
+    ]
+    timings = _timings(cmd, {"a.py": 1200, "b.py": 1800})
+    timings["setupMs"] = 60_000
+    timings = _with_tests(
+        timings,
+        "a.py",
+        {"test_a1": 700, "test_a2": 200},
+    )
+    timings = _with_tests(
+        timings,
+        "b.py",
+        {
+            "test_b1[0]": 100,
+            "test_b1[1]": 200,
+            "test_b1[2]": 200,
+            "test_b2[0]": 400,
+            "test_b2[1]": 900,
+        },
+    )
+    result = rs.plan(commands, timings)
+    assert result["shards"] == 3
+    assert not result["overBudget"]
+    assert result["estimates"] == [900.0, 900.0, 900.0]
+    assert set(result["commands"][0]["split"]) == {"tests/a.py", "tests/b.py"}
+
+
+def test_plugin_skips_importing_split_file_on_non_owning_shards(tmp_path):
+    """A split file owned only by shards [0, 1] of a 3-shard step is never
+    imported by shard 2, including with explicit file args, `--deselect`, or
+    a positional `::` selection on an unrelated file."""
+    import_log = tmp_path / "imports.log"
+    _project(
+        tmp_path,
+        {
+            "pkg/test_split.py": (
+                "import os\n"
+                f"with open({str(import_log)!r}, 'a') as _f:\n"
+                "    _f.write(os.environ.get('BUILDKITE_PARALLEL_JOB', 'none') + '\\n')\n"
+                "def test_a(): pass\n"
+                "def test_b(): pass\n"
+            ),
+            "pkg/test_other.py": "def test_c(): pass\ndef test_skip(): pass\n",
+        },
+    )
+    cases = [
+        (
+            "pytest -v pkg",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_other.py::test_skip",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+        (
+            "pytest -v pkg/test_split.py pkg/test_other.py",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_other.py::test_skip",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+        (
+            "pytest -v pkg/test_split.py pkg/test_other.py --deselect=tests/pkg/test_other.py::test_skip",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+        (
+            "pytest -v pkg/test_split.py pkg/test_other.py --deselect tests/pkg/test_other.py::test_skip",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+        (
+            "pytest -v pkg/test_split.py pkg/test_other.py::test_c",
+            [
+                "pkg/test_other.py::test_c",
+                "pkg/test_split.py::test_a",
+                "pkg/test_split.py::test_b",
+            ],
+        ),
+    ]
+    for command, expected in cases:
+        if import_log.exists():
+            import_log.unlink()
+        planned = {
+            "args": shlex.split(command)[1:],
+            "prefix": "tests/",
+            "label": "Command (1/1)",
+            "files": {"tests/pkg/test_other.py": 2},
+            "split": {
+                "tests/pkg/test_split.py": {
+                    "shards": [0, 1],
+                    "functions": {
+                        "tests/pkg/test_split.py::test_a": 0,
+                        "tests/pkg/test_split.py::test_b": 1,
+                    },
+                }
+            },
+            "position": 0,
+        }
+        plan = {"shards": 3, "commands": [planned]}
+        actual = []
+        for shard in range(3):
+            run = _run(tmp_path, command, plan, shard)
+            assert run.returncode == 0, run.stdout + run.stderr
+            actual.extend(_ran(run.stdout))
+        assert sorted(actual) == expected, command
+        imported_by = import_log.read_text().splitlines()
+        assert sorted(imported_by) == ["0", "1"], command
+
+    # A positional `::` targeting the split file itself must still exit 0 on
+    # non-owning shard 2 rather than failing with "not found".
+    node_cmd = "pytest -v pkg/test_split.py::test_a pkg/test_other.py::test_c"
+    node_plan = {
+        "shards": 3,
+        "commands": [
+            {
+                "args": shlex.split(node_cmd)[1:],
+                "prefix": "tests/",
+                "label": "Command (1/1)",
+                "files": {"tests/pkg/test_other.py": 2},
+                "split": {
+                    "tests/pkg/test_split.py": {
+                        "shards": [0, 1],
+                        "functions": {
+                            "tests/pkg/test_split.py::test_a": 0,
+                            "tests/pkg/test_split.py::test_b": 1,
+                        },
+                    }
+                },
+                "position": 0,
+            }
+        ],
+    }
+    node_actual = []
+    for shard in range(3):
+        run = _run(tmp_path, node_cmd, node_plan, shard)
+        assert run.returncode == 0, run.stdout + run.stderr
+        node_actual.extend(_ran(run.stdout))
+    assert sorted(node_actual) == [
+        "pkg/test_other.py::test_c",
+        "pkg/test_split.py::test_a",
+    ]
+
+
+def test_plugin_keeps_exit_5_for_empty_selection_across_multiple_shards(tmp_path):
+    """When explicit file args belong to different shards and a filter matches
+    zero tests across the entire command, every shard still exits 5; when a
+    filter matches tests only in another shard, the empty shard exits 0."""
+    _project(
+        tmp_path,
+        {
+            "pkg/test_a.py": "def test_in_a(): pass\n",
+            "pkg/test_b.py": "def test_in_b(): pass\n",
+        },
+    )
+    empty_cmd = "pytest -v pkg/test_a.py pkg/test_b.py -k NO_SUCH_TEST_112233"
+    empty_plan = {
+        "shards": 2,
+        "commands": [
+            {
+                "args": shlex.split(empty_cmd)[1:],
+                "prefix": "tests/",
+                "label": "Command (1/1)",
+                "files": {"tests/pkg/test_a.py": 0, "tests/pkg/test_b.py": 1},
+                "split": {},
+                "position": 0,
+            }
+        ],
+    }
+    for shard in (0, 1):
+        run = _run(tmp_path, empty_cmd, empty_plan, shard)
+        assert run.returncode == 5, (shard, run.stdout + run.stderr)
+
+    other_cmd = "pytest -v pkg/test_a.py pkg/test_b.py -k test_in_b"
+    other_plan = {
+        "shards": 2,
+        "commands": [
+            {
+                "args": shlex.split(other_cmd)[1:],
+                "prefix": "tests/",
+                "label": "Command (1/1)",
+                "files": {"tests/pkg/test_a.py": 0, "tests/pkg/test_b.py": 1},
+                "split": {},
+                "position": 0,
+            }
+        ],
+    }
+    run0 = _run(tmp_path, other_cmd, other_plan, 0)
+    run1 = _run(tmp_path, other_cmd, other_plan, 1)
+    assert run0.returncode == 0, run0.stdout + run0.stderr
+    assert run1.returncode == 0, run1.stdout + run1.stderr
+    assert _ran(run0.stdout) == []
+    assert _ran(run1.stdout) == ["pkg/test_b.py::test_in_b"]
+
+    # --collect-only keeps the same exit-code semantics: exit 0 on an empty
+    # shard when another shard selects tests, exit 5 when no shard does.
+    for cmd, expected_rc in (
+        (other_cmd + " --collect-only", 0),
+        (empty_cmd + " --collect-only", 5),
+    ):
+        plan_obj = {
+            "shards": 2,
+            "commands": [
+                {
+                    "args": shlex.split(cmd)[1:],
+                    "prefix": "tests/",
+                    "label": "Command (1/1)",
+                    "files": {"tests/pkg/test_a.py": 0, "tests/pkg/test_b.py": 1},
+                    "split": {},
+                    "position": 0,
+                }
+            ],
+        }
+        run = _run(tmp_path, cmd, plan_obj, 0)
+        assert run.returncode == expected_rc, (cmd, run.stdout + run.stderr)
+
+
+def test_plugin_does_not_retry_failed_inventory_on_empty_recording_shard(monkeypatch):
+    """A recording shard whose _expected_inventory() failed (returned None)
+    reuses that result in pytest_sessionfinish instead of invoking a second
+    300-second collection subprocess when local selection is empty."""
+    import runtime_shard_plugin as plugin_mod
+
+    monkeypatch.setenv(plugin_mod.COVERAGE_DIR_ENV, "/tmp/unused-coverage")
+    command = {
+        "files": {"tests/pkg/test_a.py": 0, "tests/pkg/test_b.py": 1},
+        "split": {},
+        "prefix": "tests/",
+        "label": "Command (1/1)",
+        "fallback": 0,
+        "position": 0,
+    }
+    plugin = plugin_mod.ShardPlugin(command, shard=0, shards=2, step_key="k")
+    plugin.dropped_files = 1
+    calls = []
+    monkeypatch.setattr(
+        plugin, "_expected_inventory", lambda cfg: (calls.append(cfg), None)[1]
+    )
+
+    class _Cfg:
+        def getoption(self, name):
+            return False
+
+    class _Session:
+        def __init__(self):
+            self.config = _Cfg()
+            self.exitstatus = pytest.ExitCode.NO_TESTS_COLLECTED
+            self.shouldstop = False
+            self.shouldfail = False
+
+    session = _Session()
+    monkeypatch.setattr(plugin, "_write_record", lambda finished: None)
+    plugin.pytest_collection_modifyitems(session, session.config, [])
+    plugin.pytest_sessionfinish(session, pytest.ExitCode.NO_TESTS_COLLECTED)
+    assert len(calls) == 1
+    assert session.exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED
+
+
+def test_plugin_spreads_unseen_cases_of_case_split_function_across_its_shards(
+    tmp_path, monkeypatch
+):
+    """When a PR adds new parametrized cases to a case-split function, the
+    plugin spreads them across that function's shards instead of dumping all of
+    them onto one shard, and runs every test exactly once."""
+    _project(
+        tmp_path,
+        {
+            "test_cases.py": (
+                "import pytest\n"
+                "@pytest.mark.parametrize('i', range(15))\n"
+                "def test_x(i): pass\n"
+            )
+        },
+    )
+    command = "pytest -v test_cases.py"
+    # Main only timed cases 0..2 (3 shards); PR adds cases 3..14 (12 new cases).
+    timings = _with_tests(
+        _timings(command, {"test_cases.py": 2100}),
+        "test_cases.py",
+        {f"test_x[{i}]": 700 for i in range(3)},
+    )
+    monkeypatch.setattr(rs, "fetch_timings", lambda key, queue: timings)
+    result, _ = rs.plan_step(
+        "k", [command], "/vllm-workspace/tests", str(tmp_path), AgentQueue.H200
+    )
+    assert result["shards"] == 3
+    split = result["commands"][0]["split"]["tests/test_cases.py"]
+    plan = {"shards": result["shards"], "commands": result["commands"]}
+    expected = _ran(_run(tmp_path, command, None, 0).stdout)
+    assert len(expected) == 15
+    per_shard_new = []
+    actual = []
+    for shard in range(plan["shards"]):
+        run = _run(tmp_path, command, plan, shard)
+        assert run.returncode == 0, run.stdout + run.stderr
+        ran = _ran(run.stdout)
+        actual.extend(ran)
+        # Timed cases must land on their exact planned shards, not hashed ones.
+        for nodeid, planned_shard in split["cases"].items():
+            short = nodeid.removeprefix("tests/")
+            assert (short in ran) == (shard == planned_shard)
+        per_shard_new.append(
+            sum(1 for node in ran if int(node.split("[")[1][:-1]) >= 3)
+        )
+    assert sorted(actual) == sorted(expected)
+    # New cases spread across at least 2 of the 3 shards (never all 12 on 1).
+    assert sum(1 for n in per_shard_new if n > 0) >= 2
+
+
+def test_plugin_routes_new_case_of_intact_function_to_that_functions_shard(
+    tmp_path, monkeypatch
+):
+    """New parametrized cases of a function kept intact in `functions` all land
+    on that exact function's shard alongside its siblings."""
+    _project(
+        tmp_path,
+        {
+            "test_fns.py": (
+                "import pytest\n"
+                "@pytest.mark.parametrize('i', range(8))\n"
+                "def test_a(i): pass\n"
+                "def test_b(): pass\n"
+            )
+        },
+    )
+    command = "pytest -v test_fns.py"
+    # Main timed test_a[0..1] (intact function) and test_b; PR adds test_a[2..7].
+    timings = _with_tests(
+        _timings(command, {"test_fns.py": 2000}),
+        "test_fns.py",
+        {"test_a[0]": 500, "test_a[1]": 500, "test_b": 1000},
+    )
+    monkeypatch.setattr(rs, "fetch_timings", lambda key, queue: timings)
+    result, _ = rs.plan_step(
+        "k", [command], "/vllm-workspace/tests", str(tmp_path), AgentQueue.H200
+    )
+    split = result["commands"][0]["split"]["tests/test_fns.py"]
+    target_shard = split["functions"]["tests/test_fns.py::test_a"]
+    plan = {"shards": result["shards"], "commands": result["commands"]}
+    actual = []
+    for shard in range(plan["shards"]):
+        run = _run(tmp_path, command, plan, shard)
+        assert run.returncode == 0, run.stdout + run.stderr
+        ran = _ran(run.stdout)
+        actual.extend(ran)
+        for i in range(8):
+            assert (f"test_fns.py::test_a[{i}]" in ran) == (shard == target_shard)
+    assert len(actual) == 9
+
+
+def test_plugin_supports_legacy_part_based_split_format(tmp_path):
+    """Legacy `{"shards": {"0": 0, "1": 1}, "assign": {...}}` plans still route
+    exact cases (including a function spanning multiple parts), unseen siblings,
+    and new functions through ShardPlugin and rs.owners()."""
+    _project(
+        tmp_path,
+        {
+            "test_legacy.py": (
+                "import pytest\n"
+                "@pytest.mark.parametrize('i', range(4))\n"
+                "def test_p(i): pass\n"
+                "@pytest.mark.parametrize('j', range(2))\n"
+                "def test_q(j): pass\n"
+                "def test_b(): pass\n"
+                "def test_new(): pass\n"
+            )
+        },
+    )
+    command = "pytest -v test_legacy.py"
+    planned = {
+        "args": ["-v", "test_legacy.py"],
+        "prefix": "tests/",
+        "label": "Command (1/1)",
+        "files": {},
+        "split": {
+            "tests/test_legacy.py": {
+                "shards": {"0": 0, "1": 1},
+                "assign": {
+                    # test_p spans both parts: exact lookup must route [0]->0 and [1]->1.
+                    "tests/test_legacy.py::test_p[0]": 0,
+                    "tests/test_legacy.py::test_p[1]": 1,
+                    # test_q[0] is on part 1: unseen test_q[1] must inherit part 1.
+                    "tests/test_legacy.py::test_q[0]": 1,
+                    "tests/test_legacy.py::test_b": 1,
+                },
+            }
+        },
+        "position": 0,
+    }
+    assert rs.owners(planned) == [0, 1]
+    plan = {"shards": 2, "commands": [planned]}
+    actual = []
+    by_shard = {}
+    for shard in range(2):
+        run = _run(tmp_path, command, plan, shard)
+        assert run.returncode == 0, run.stdout + run.stderr
+        ran = _ran(run.stdout)
+        by_shard[shard] = set(ran)
+        actual.extend(ran)
+    assert sorted(actual) == [
+        "test_legacy.py::test_b",
+        "test_legacy.py::test_new",
+        "test_legacy.py::test_p[0]",
+        "test_legacy.py::test_p[1]",
+        "test_legacy.py::test_p[2]",
+        "test_legacy.py::test_p[3]",
+        "test_legacy.py::test_q[0]",
+        "test_legacy.py::test_q[1]",
+    ]
+    assert "test_legacy.py::test_p[0]" in by_shard[0]
+    assert "test_legacy.py::test_p[1]" in by_shard[1]
+    assert "test_legacy.py::test_q[0]" in by_shard[1]
+    assert "test_legacy.py::test_q[1]" in by_shard[1]
+    assert "test_legacy.py::test_b" in by_shard[1]
+
+
+def test_plan_fuzz_invariants_across_1000_random_steps():
+    """Deterministic 1,000-case fuzz regression verifying plan validity, size cap,
+    and no regressions against whole-file packing when whole files fit."""
+    import random
+
+    rng = random.Random(20261206)
+    for _ in range(1000):
+        n_cmds = rng.randint(1, 3)
+        setup_ms = rng.choice([0, 30_000, 60_000, 120_000, 180_000])
+        commands = []
+        timing_files = []
+        for cmd_idx in range(n_cmds):
+            cmd = f"pytest -v suite_{cmd_idx}"
+            n_files = rng.randint(1, 8)
+            files = [f"tests/suite_{cmd_idx}/test_{f}.py" for f in range(n_files)]
+            commands.append({"command": cmd, "files": files, "selected": []})
+            for f in files:
+                if rng.random() < 0.08 and timing_files:
+                    continue  # unknown file
+                n_fns = rng.randint(1, 4)
+                tests = []
+                total_ms = 0
+                for fn in range(n_fns):
+                    n_cases = rng.randint(1, 5)
+                    for c in range(n_cases):
+                        ms = rng.randint(5_000, 750_000)
+                        nodeid = (
+                            f"{f}::test_fn{fn}[{c}]"
+                            if n_cases > 1
+                            else f"{f}::test_fn{fn}"
+                        )
+                        tests.append({"nodeid": nodeid, "observedMs": ms})
+                        total_ms += ms
+                # Independent file and per-test percentiles: file observedMs can
+                # be either higher or lower than the sum of per-test estimates.
+                file_ms = max(5_000, int(total_ms * rng.uniform(0.5, 2.0)))
+                entry = {
+                    "command": cmd,
+                    "file": f,
+                    "observedMs": file_ms,
+                }
+                if file_ms > rs.TESTS_OVER_SECONDS * 1000:
+                    entry["tests"] = tests
+                timing_files.append(entry)
+        timings = {"buildNumber": 1, "setupMs": setup_ms, "files": timing_files}
+        whole_only = {
+            "buildNumber": 1,
+            "setupMs": setup_ms,
+            "files": [
+                {k: v for k, v in f.items() if k != "tests"} for f in timing_files
+            ],
+        }
+        result = rs.plan(commands, timings)
+        base = rs.plan(commands, whole_only)
+        assert result is not None and base is not None
+        assert 1 <= result["shards"] <= rs.MAX_NUMBER_OF_SHARDS
+        assert len(result["estimates"]) == result["shards"]
+        # Every file in every command is assigned to either `files` or `split`.
+        for cmd, planned in zip(commands, result["commands"]):
+            assert set(planned["files"]).isdisjoint(planned["split"])
+            assert set(planned["files"]) | set(planned["split"]) == set(cmd["files"])
+            for s in planned["files"].values():
+                assert 0 <= s < result["shards"]
+            for split in planned["split"].values():
+                assert len(split["shards"]) >= 2
+                assert split["shards"] == sorted(set(split["shards"]))
+                assert all(0 <= s < result["shards"] for s in split["shards"])
+                for s in split.get("functions", {}).values():
+                    assert s in split["shards"]
+                for s in split.get("cases", {}).values():
+                    assert s in split["shards"]
+        # When no file ended up split, every shard's estimate must match the
+        # whole-file durations (never an understated per-test sum from a collapse).
+        if all(not c["split"] for c in result["commands"]):
+            import statistics
+
+            file_ms_map = {
+                (f["command"], f["file"]): f["observedMs"] / 1000 for f in timing_files
+            }
+            exact_unknown = max(
+                rs.MIN_UNKNOWN_FILE_SECONDS,
+                statistics.median(file_ms_map.values()),
+            )
+            expected_loads = [0.0] * result["shards"]
+            for cmd, planned in zip(commands, result["commands"]):
+                for f, s in planned["files"].items():
+                    expected_loads[s] += file_ms_map.get(
+                        (cmd["command"], f), exact_unknown
+                    )
+            assert [round(x, 1) for x in expected_loads] == result["estimates"]
+        if any(c["split"] for c in result["commands"]):
+            assert (
+                len(
+                    rs.pack(
+                        {
+                            "shards": result["shards"],
+                            "commands": result["commands"],
+                            "key": "",
+                        }
+                    )
+                )
+                <= rs.MAX_PACKED_PLAN_BYTES
+            )
+        # When whole files already fit within budget, cracking must never add
+        # shards or make the slowest shard worse.
+        if not base["overBudget"]:
+            assert not result["overBudget"]
+            assert result["shards"] <= base["shards"]
+            if result["shards"] == base["shards"]:
+                assert max(result["estimates"]) <= max(base["estimates"]) + 0.1
