@@ -87,7 +87,7 @@ has no Pods on it.
    `nvidiaHookPath`, `devicePlugin.tolerations` (including `vllm.ci/quarantine`),
    or container `resources` — run:
    ```bash
-   helm upgrade hami hami --repo https://project-hami.github.io/HAMi --version 2.11.0 -n hami-system -f values.yaml --wait
+   helm upgrade hami hami --repo https://project-hami.github.io/HAMi --version 2.11.1 -n hami-system -f values.yaml --wait
    ```
    The upgrade restarts HAMi's device plugin on every sharing node, so run it
    while no shared job is running, and verify both `nvidia.com/gpu` and
@@ -97,7 +97,7 @@ has no Pods on it.
    and install:
    ```bash
    helm install hami hami --repo https://project-hami.github.io/HAMi \
-     --version 2.11.0 -n hami-system --create-namespace \
+     --version 2.11.1 -n hami-system --create-namespace \
      -f values.yaml --wait --timeout 10m
    ```
 4. Check it:
@@ -317,7 +317,7 @@ like its peers, and a drilled quarantine on the node ends `returned`.
 | `Free memory on device cuda:0 (<free>/<quota> GiB) on startup is less than desired GPU memory utilization` | earlier tests in the process still hold memory | quota at least (quota - free) / 0.08 (step 6) |
 | `No available memory for the cache blocks` | the test sizes its engine as a fraction of the visible memory | keep the step near a whole card |
 | `NCCL split failed` with a HAMi-core OOM line | quota too tight for NCCL setup | raise the quota or keep the step whole |
-| A test fails only on a memory-release check reading near the whole card (`Current: <N> GB`) | HAMi-core counts exited processes in NVML `used` (Project-HAMi/HAMi-core#432, fixed by #433) | keep that step on whole cards until a HAMi release carries the fix |
+| A test fails only on a memory-release check reading near the whole card (`Current: <N> GB`) | HAMi-core counted exited processes in NVML `used` (Project-HAMi/HAMi-core#432, fixed by #433, released in HAMi 2.11.1) | check `helm list -n hami-system` shows chart 2.11.1 or later; on an older chart, upgrade (step 2) or keep the step on whole cards |
 
 ## Quick checklist
 

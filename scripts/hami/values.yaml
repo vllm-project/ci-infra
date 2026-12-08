@@ -1,4 +1,4 @@
-# HAMi Helm chart 2.11.0 values for a CI GPU cluster that runs the NVIDIA GPU
+# HAMi Helm chart 2.11.1 values for a CI GPU cluster that runs the NVIDIA GPU
 # Operator. Tested on the B200 and H100 Kubernetes clusters. See RUNBOOK.md.
 scheduler:
   replicas: 2                        # leader election is on by default; with one replica, quota Pods created while it is down stay Pending for good
