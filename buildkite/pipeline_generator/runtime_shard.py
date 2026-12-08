@@ -432,7 +432,6 @@ class _Candidate(NamedTuple):
     planned: List[Dict]
     oversized: List[str]
     extra_file_shards: int
-    packed_bytes: int
 
 
 def _unit_sort_key(unit: _Unit) -> Tuple[float, int, str, str]:
@@ -513,17 +512,19 @@ def _pack_units(
             else:
                 candidates = range(count)
 
+            # Only give sibling affinity when staying on an existing shard
+            # does not push it past the even share.
+            used_fits_even = bool(used) and any(
+                loads[u_s] + unit.seconds <= even_share for u_s in used
+            )
+
             def choice_key(s: int) -> Tuple[int, float, float, int]:
-                projected = loads[s] + unit.seconds
-                fits = projected <= max_shard_seconds
-                # Only give sibling affinity when staying on an existing shard
-                # does not push it past the even share.
-                affinity_applies = (
-                    used
-                    and s not in used
-                    and any(loads[u_s] + unit.seconds <= even_share for u_s in used)
+                fits = loads[s] + unit.seconds <= max_shard_seconds
+                extra = (
+                    SPLIT_EXTRA_SHARD_PENALTY_SECONDS
+                    if used_fits_even and s not in used
+                    else 0.0
                 )
-                extra = SPLIT_EXTRA_SHARD_PENALTY_SECONDS if affinity_applies else 0.0
                 return (0 if fits else 1, loads[s] + extra, loads[s], s)
 
             shard = min(candidates, key=choice_key)
@@ -917,17 +918,20 @@ def plan(
     unknown_seconds = max(MIN_UNKNOWN_FILE_SECONDS, statistics.median(known))
 
     unknown_files, filtered_unknown_files = [], []
-    filtered = [_picks_tests(entry["command"]) for entry in commands]
+    filtered: Dict[int, bool] = {}
     seconds_of = {}
     for (index, file), key in keys.items():
         if key is not None:
             seconds_of[(index, file)] = file_seconds[key]
-        elif filtered[index]:
-            seconds_of[(index, file)] = MIN_UNKNOWN_FILE_SECONDS
-            filtered_unknown_files.append(file)
         else:
-            seconds_of[(index, file)] = unknown_seconds
-            unknown_files.append(file)
+            if index not in filtered:
+                filtered[index] = _picks_tests(commands[index]["command"])
+            if filtered[index]:
+                seconds_of[(index, file)] = MIN_UNKNOWN_FILE_SECONDS
+                filtered_unknown_files.append(file)
+            else:
+                seconds_of[(index, file)] = unknown_seconds
+                unknown_files.append(file)
 
     # Only main's timing under this command's own label can justify trimming
     # shards (below); a file-only match, or a label two of the step's commands
@@ -951,16 +955,6 @@ def plan(
             fn = nodeid.split("[")[0]
             by_fn.setdefault(fn, []).append((nodeid, test_seconds))
         file_functions[(index, file)] = by_fn
-
-    # Pre-parse command args for measuring the complete serialized env payload.
-    command_args: List[List[str]] = []
-    for entry in commands:
-        try:
-            _, words = env_and_words(entry["command"])
-            command_args.append(words[1:])
-        except ValueError:  # unit tests may pass synthetic non-shell labels
-            command_args.append([])
-    total_cmd_count = len(commands) + setup_count
 
     # Start with whole files (file-first fast path). Keep a lookup back to each
     # whole-file unit so evaluate() can restore a file's original duration
@@ -1074,25 +1068,12 @@ def plan(
         planned, oversized, extra_file_shards = _serialize_commands(
             packed.units, packed.shard_of, len(commands)
         )
-        envelope_cmds = [
-            _command_envelope(
-                planned_cmd,
-                command_args[idx],
-                prefix,
-                setup_count + idx,
-                total_cmd_count,
-                packed.loads,
-            )
-            for idx, planned_cmd in enumerate(planned)
-        ]
-        packed_bytes = _packed_env_bytes(packed.count, envelope_cmds, step_key)
         return _Candidate(
             pack=packed,
             known_max_load=known_max_load,
             planned=planned,
             oversized=oversized,
             extra_file_shards=extra_file_shards,
-            packed_bytes=packed_bytes,
         )
 
     def pick_target(
@@ -1134,6 +1115,14 @@ def plan(
 
     # Single-shard steps that already fit stay untouched on the file-first path.
     if not (best.pack.count == 1 and max(best.pack.loads) <= max_shard_seconds):
+        command_args: List[List[str]] = []
+        for entry in commands:
+            try:
+                _, words = env_and_words(entry["command"])
+                command_args.append(words[1:])
+            except ValueError:  # unit tests may pass synthetic non-shell labels
+                command_args.append([])
+        total_cmd_count = len(commands) + setup_count
         reduce_budget = max_shard_seconds - SHARD_REDUCE_HEADROOM_SECONDS
         for _ in range(MAX_CRACK_STEPS):
             total = sum(u.seconds for u in working.units)
@@ -1180,7 +1169,21 @@ def plan(
                 + working.units[target_index + 1 :]
             )
             candidate = evaluate(next_units)
-            if candidate.packed_bytes > MAX_PACKED_PLAN_BYTES:
+            envelope_cmds = [
+                _command_envelope(
+                    planned_cmd,
+                    command_args[idx],
+                    prefix,
+                    setup_count + idx,
+                    total_cmd_count,
+                    candidate.pack.loads,
+                )
+                for idx, planned_cmd in enumerate(candidate.planned)
+            ]
+            if (
+                _packed_env_bytes(candidate.pack.count, envelope_cmds, step_key)
+                > MAX_PACKED_PLAN_BYTES
+            ):
                 blocked.add(target)
                 continue
             if _is_better_candidate(candidate, best, max_shard_seconds):
