@@ -15,6 +15,7 @@ from step import Step
         docker_plugin.h200_18gb_plugin_template,
         docker_plugin.h200_35gb_plugin_template,
         docker_plugin.h200_plugin_template,
+        docker_plugin.p5en_plugin_template,
         docker_plugin.b200_plugin_template,
         docker_plugin.arm_cpu_plugin_template,
     ],
@@ -79,3 +80,18 @@ def test_arm_cpu_plugin_has_no_gpus_and_mounts_the_agent_hf_cache(
     assert plugin["volumes"] == [
         "/var/lib/buildkite-agent/.cache/huggingface:/root/.cache/huggingface"
     ]
+
+
+def test_p5en_plugin_exposes_efa_devices_and_memlock(fake_global_config):
+    from buildkite_step import get_agent_queue
+    from constants import AgentQueue
+
+    step = Step(label="EFA test", device="p5en", num_devices=2)
+    plugin = docker_plugin.get_docker_plugin(step, "example/image:latest")
+
+    assert get_agent_queue(step) == AgentQueue.P5EN
+    assert plugin["gpus"] == "all"
+    assert "/dev/infiniband" in plugin["devices"]
+    assert "IPC_LOCK" in plugin["add-caps"]
+    assert "SYS_RESOURCE" in plugin["add-caps"]
+    assert "memlock=-1:-1" in plugin["ulimits"]

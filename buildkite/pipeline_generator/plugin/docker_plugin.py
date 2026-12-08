@@ -89,6 +89,30 @@ h200_plugin_template = {
     ],
 }
 
+# Self-hosted AWS p5en EC2 agents (H200 + EFA). Expose /dev/infiniband and
+# unlock memlock so libfabric / aws-ofi-nccl (DeepEPv2 GIN and NIXL LIBFABRIC)
+# can register GPU and host memory over EFA.
+p5en_plugin_template = {
+    "image": "",
+    "always-pull": True,
+    "propagate-environment": True,
+    "gpus": "all",
+    "devices": ["/dev/infiniband"],
+    "add-caps": ["IPC_LOCK", "SYS_RESOURCE"],
+    "ulimits": ["memlock=-1:-1"],
+    "environment": [
+        "VLLM_USAGE_SOURCE=ci-test",
+        "NCCL_CUMEM_HOST_ENABLE=0",
+        "HF_TOKEN",
+        "HF_HOME",
+        "CODECOV_TOKEN",
+        "BUILDKITE_ANALYTICS_TOKEN",
+    ],
+    "volumes": [
+        "/dev/shm:/dev/shm",
+    ],
+}
+
 b200_plugin_template = {
     "image": "",
     "always-pull": True,
@@ -156,6 +180,8 @@ def get_docker_plugin(step: Step, image: str):
         plugin = copy.deepcopy(h200_35gb_plugin_template)
     elif step.device == DeviceType.H200:
         plugin = copy.deepcopy(h200_plugin_template)
+    elif step.device == DeviceType.P5EN:
+        plugin = copy.deepcopy(p5en_plugin_template)
     elif step.device == DeviceType.B200:
         plugin = copy.deepcopy(b200_plugin_template)
     elif step.device == DeviceType.AMD_ZEN5_CPU:
