@@ -280,39 +280,37 @@ class ShardPlugin:
             self._node_target_paths = targets
         return os.path.realpath(str(module_path)) in self._node_target_paths
 
-    def _ignore_owners(self, collection_path, config):
-        """Return (relative_path, owning_shards) if this file belongs solely to
-        other shards, or None if this shard may collect from it."""
-        relative = os.path.relpath(str(collection_path), str(config.rootpath))
+    def _skip_foreign_file(self, path, config):
+        """Record and return True if `path` belongs solely to other shards."""
+        relative = os.path.relpath(str(path), str(config.rootpath))
         key = relative.replace(os.sep, "/")
         shard = self.files.get(key)
         if shard is not None and shard != self.shard:
-            return relative, [shard]
-        split = self.split.get(key)
-        if split is not None:
+            owners = [shard]
+        else:
+            split = self.split.get(key)
+            if split is None:
+                return False
             split_shards = split["shards"]
-            owners = (
+            split_owners = (
                 split_shards.values()
                 if isinstance(split_shards, dict)
                 else split_shards
             )
-            if self.shard not in owners:
-                return relative, sorted(set(owners))
-        return None
+            if self.shard in split_owners:
+                return False
+            owners = sorted(set(split_owners))
+        self.dropped_files += 1
+        for owner in owners:
+            self.elsewhere_files.setdefault(owner, set()).add(relative)
+        return True
 
     def pytest_ignore_collect(self, collection_path, config):
         """A file planned whole for another shard, or split across shards that
         do not include this shard, isn't even imported. The inventory uses an
         isolated pytest, so the live shard does not import other shards' files
         to build that list."""
-        skipped = self._ignore_owners(collection_path, config)
-        if skipped is not None:
-            relative, owners = skipped
-            self.dropped_files += 1
-            for owner in owners:
-                self.elsewhere_files.setdefault(owner, set()).add(relative)
-            return True
-        return None
+        return True if self._skip_foreign_file(collection_path, config) else None
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_pycollect_makemodule(self, module_path, parent):
@@ -322,12 +320,7 @@ class ShardPlugin:
         is targeted by a positional `file::node` selection."""
         if self._is_node_selected(module_path, parent.config):
             return None
-        skipped = self._ignore_owners(module_path, parent.config)
-        if skipped is not None:
-            relative, owners = skipped
-            self.dropped_files += 1
-            for owner in owners:
-                self.elsewhere_files.setdefault(owner, set()).add(relative)
+        if self._skip_foreign_file(module_path, parent.config):
             return _SkippedFile.from_parent(parent, path=module_path)
         return None
 
@@ -336,17 +329,7 @@ class ShardPlugin:
         if file in self.split:
             split = self.split[file]
             if "assign" in split:
-                # Legacy part-based plan format.
-                part = split["assign"].get(item.nodeid)
-                if part is None:
-                    function = item.nodeid.split("[")[0]
-                    for nodeid, known in split["assign"].items():
-                        if nodeid.split("[")[0] == function:
-                            part = known
-                            break
-                if part is None:
-                    part = zlib.crc32(function.encode()) % len(split["shards"])
-                return split["shards"][str(part)]
+                return _legacy_owner(split, item.nodeid)
             cases = split.get("cases")
             if cases and item.nodeid in cases:
                 return cases[item.nodeid]
@@ -642,6 +625,20 @@ class ShardPlugin:
             pytest.ExitCode.INTERNAL_ERROR,
         )
         self._write_record(finished=not stopped)
+
+
+def _legacy_owner(split, nodeid):
+    """Shard owner under the legacy part-based `assign` split format."""
+    part = split["assign"].get(nodeid)
+    if part is None:
+        function = nodeid.split("[")[0]
+        for known_nodeid, known_part in split["assign"].items():
+            if known_nodeid.split("[")[0] == function:
+                part = known_part
+                break
+    if part is None:
+        part = zlib.crc32(function.encode()) % len(split["shards"])
+    return split["shards"][str(part)]
 
 
 def _plural(count, noun):
