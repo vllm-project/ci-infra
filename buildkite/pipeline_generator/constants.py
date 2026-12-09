@@ -41,6 +41,8 @@ class DeviceType(str, Enum):
     AMD_MI355_2 = "mi355_2"
     AMD_MI355_4 = "mi355_4"
     AMD_MI355_8 = "mi355_8"
+    AMD_GFX1151 = "gfx1151"
+    AMD_GFX1201 = "gfx1201"
     DGX_SPARK = "dgx-spark"
     AMD_ZEN5_CPU = "zen5"
 
@@ -96,6 +98,8 @@ class AgentQueue(str, Enum):
     AMD_MI355_2 = "amd_mi355_2"
     AMD_MI355_4 = "amd_mi355_4"
     AMD_MI355_8 = "amd_mi355_8"
+    AMD_GFX1151 = "amd_gfx1151"
+    AMD_GFX1201 = "amd_gfx1201"
     DGX_SPARK = "dgx-spark"
     REDHAT_H100_FRANKFURT = "RedHat-H100-Frankfurt"
     AMD_ZEN5_CPU = "amd-zen5-cpu"

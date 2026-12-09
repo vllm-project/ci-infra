@@ -570,6 +570,8 @@ def test_rocm_stack_change_respects_noauto_and_only_step_keys(
         ("mi325_1", AgentQueue.AMD_MI325_1),
         ("mi355_dpx", AgentQueue.AMD_MI355_DPX),
         ("mi300_dpx", AgentQueue.AMD_MI300_DPX),
+        ("gfx1151", AgentQueue.AMD_GFX1151),
+        ("gfx1201", AgentQueue.AMD_GFX1201),
     ],
 )
 def test_dind_false_mirror_uses_native_runner_gating(fake_global_config, device, queue):
@@ -922,6 +924,12 @@ def test_amd_mirror_without_timeout_uses_standard_timeout(fake_global_config):
         ("LM Eval Small Models", "mi300_dpx_2", ":amd: (MI300 DPX) LM Eval Small Models"),
         ("LM Eval Small Models", "mi300_dpx_4", ":amd: (MI300 DPX) LM Eval Small Models"),
         (":amd: (MI355) Fusion E2E TP2", "mi355_2", ":amd: (MI355) Fusion E2E TP2"),
+        ("GPQA Eval (GPT-OSS)", "gfx1151", ":amd: (Strix Halo) GPQA Eval (GPT-OSS)"),
+        (
+            ":nvidia: (H100) GPQA Eval (GPT-OSS)",
+            "gfx1201",
+            ":amd: (R9700) GPQA Eval (GPT-OSS)",
+        ),
         (":docker: Refresh ROCm base", "amd_cpu", ":docker: Refresh ROCm base"),
     ],
 )
@@ -1045,6 +1053,8 @@ def test_amd_mirror_parallelism_override(fake_global_config, amd_parallelism, ex
         ("amd_cpu", True),
         ("mi300_2", True),
         ("mi355_8", True),
+        ("gfx1151", True),
+        ("gfx1201", True),
         ("h100", False),
         (None, False),
     ],
