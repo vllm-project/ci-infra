@@ -144,7 +144,8 @@ def pick(
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Split `entries` into the picked jobs, with every deferred job they
     depend on, and the rest. A dependency that is not in `entries` is already
-    in the build and is left alone.
+    in the build and is left alone. An entry's "needs" lists jobs it waits
+    for by itself, without a depends_on.
     """
     by_key = {entry["step"]["key"]: entry for entry in entries}
     unknown = picked - by_key.keys()
@@ -155,7 +156,11 @@ def pick(
     chosen = set(picked)
     pending = list(picked)
     while pending:
-        for dependency in by_key[pending.pop()]["step"].get("depends_on") or []:
+        entry = by_key[pending.pop()]
+        for dependency in [
+            *(entry["step"].get("depends_on") or []),
+            *entry.get("needs", []),
+        ]:
             if dependency in by_key and dependency not in chosen:
                 chosen.add(dependency)
                 pending.append(dependency)

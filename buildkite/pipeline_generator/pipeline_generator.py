@@ -10,6 +10,7 @@ import yaml
 
 from amd import (
     AMD_ALWAYS_RUN_STEP_KEYS,
+    AMD_ARTIFACT_STEP,
     is_amd_gpu_device,
     normalize_amd_depends_on,
     rocm_build_layout,
@@ -513,6 +514,9 @@ def write_deferred_steps(
     for group_step in deferred_group_steps:
         for step in group_step.steps:
             entry = {"group": group_step.group, "step": step.dict(exclude_none=True)}
+            if step.key == AMD_ARTIFACT_STEP:
+                # It needs the base steps (see select_steps_and_dependencies).
+                entry["needs"] = sorted(AMD_ALWAYS_RUN_STEP_KEYS)
             if group_step.group == AMD_GROUP:
                 parent = step.key[len("amd-") :] if step.key.startswith("amd-") else ""
                 entry["list"] = f"AMD - {group_of_step.get(parent, 'Other')}"
@@ -673,6 +677,14 @@ def select_steps_and_dependencies(
             )
             if not runs_on(platform, amd_mirror.get("device")):
                 off_platform_keys.add(mirror_key)
+
+    if AMD_ARTIFACT_STEP in steps_by_key:
+        # vLLM's build.sh reads, in the AMD image build, what the base steps
+        # record, so it needs them in the build with or without a depends_on.
+        dependencies_by_key[AMD_ARTIFACT_STEP] = [
+            *dependencies_by_key[AMD_ARTIFACT_STEP],
+            *sorted(AMD_ALWAYS_RUN_STEP_KEYS & steps_by_key.keys()),
+        ]
 
     missing = requested_step_keys - steps_by_key.keys()
     if missing:
