@@ -541,8 +541,10 @@ MIRROR_OVERRIDABLE = {
 # "exactly these, plus what they depend on". Imported, not copied.
 ONLY_STEP_KEYS_ENV = ONLY_STEP_KEYS_ENV_VAR
 
-# The opt-in gates for the rust binary: vllm-rs never launches unless one is
-# set, so a step that exports one runs rust code.
+# The gates for the rust binary: a step that sets one runs rust code, except
+# VLLM_USE_RUST_FRONTEND=0, which pins the Python frontend. Unset means auto
+# since vllm#72769 and may launch vllm-rs too; those steps are left to main's
+# builds rather than run on every rust change.
 # Update when: vllm/envs.py renames the gates or grows a third.
 # Guard: tests/test_handwritten.py::test_rust_gate_env_vars_exist.
 RUST_GATE_ENV_VARS = ("VLLM_USE_RUST_FRONTEND", "VLLM_USE_RUST_BENCH")
