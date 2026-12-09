@@ -58,8 +58,6 @@ AMD_ROCM_STACK_FILES = (
     "docker/Dockerfile.rocm_base",
     "tools/vllm-rocm/therock_wheels.py",
 )
-# Picks the ROCm nightly a ROCM_TOT build's stack image installs.
-ROCM_TOT_RESOLVER = ".buildkite/scripts/rocm/select_rocm_nightly.py"
 AMD_ROCM_BASE_REFRESH_TIMEOUT_MINUTES = 9 * 60
 AMD_ROCM_BASE_REFRESH_NOOP_TIMEOUT_MINUTES = 15
 # vLLM builds AITER only for these (AITER_ROCM_ARCH in docker/Dockerfile.rocm_base).
@@ -272,6 +270,23 @@ def runs_on(platform: Optional[Platform], device: Optional[str]) -> bool:
 
 def valid_amd_gpu_devices() -> List[str]:
     return list(AMD_DEVICE_CONFIGS)
+
+
+# The vLLM script each AMD nightly needs; without it the nightly would test the pinned stack.
+AMD_NIGHTLY_SCRIPTS = {
+    "AITER_NIGHTLY": ".buildkite/scripts/rocm/build.sh",
+    "ROCM_TOT": ".buildkite/scripts/rocm/select_rocm_nightly.py",
+}
+
+
+def amd_nightly(config: dict) -> Optional[str]:
+    """The flag of the scheduled AMD nightly this build is, if any: the newest
+    ROCm (ROCM_TOT) or AITER (AITER_NIGHTLY)."""
+    if config.get("rocm_tot") == "1":
+        return "ROCM_TOT"
+    if config.get("aiter_nightly") == "1":
+        return "AITER_NIGHTLY"
+    return None
 
 
 def runs_in_aiter_nightly(device: Optional[str]) -> bool:

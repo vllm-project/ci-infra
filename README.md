@@ -105,7 +105,7 @@ The pipeline generator does the same when `AITER_NIGHTLY=1` is set on a build it
 
 #### ROCm tip-of-tree (AMD CI)
 
-`ROCM_TOT=1`, on a scheduled `amd-ci` build of `main`, tests vLLM on the newest [TheRock](https://github.com/ROCm/TheRock) nightly ROCm, torch and triton wheels instead of the ROCm pinned in `docker/Dockerfile.rocm_base`. It runs every AMD step on every AMD GPU (MI250 too, unlike the AITER nightly), unblocked, and writes only to `rocm/vllm-dev`. vLLM's `build.sh` picks the nightly (`.buildkite/scripts/rocm/select_rocm_nightly.py`; `ROCM_TOT_DATE=YYYYMMDD` pins one) and builds a stack image of its own. Bootstrap and the pipeline generator fail on a vLLM checkout without that script, or with `AITER_NIGHTLY=1` too: there is no AITER nightly wheel for a nightly ROCm.
+`ROCM_TOT=1`, on a scheduled `amd-ci` build of `main`, tests vLLM on the newest [TheRock](https://github.com/ROCm/TheRock) nightly ROCm, torch and triton wheels instead of the ROCm pinned in `docker/Dockerfile.rocm_base`. It runs every AMD step on every AMD GPU (MI250 too, unlike the AITER nightly), unblocked, and writes only to `rocm/vllm-dev`. vLLM's `build.sh` picks the nightly (`.buildkite/scripts/rocm/select_rocm_nightly.py`; `ROCM_TOT_DATE=YYYYMMDD` pins one) and builds a stack image of its own. Bootstrap and the pipeline generator fail on a vLLM checkout without that script, and vLLM's `build.sh` refuses it combined with `AITER_NIGHTLY=1`.
 
 ### Bootstrap Scripts
 

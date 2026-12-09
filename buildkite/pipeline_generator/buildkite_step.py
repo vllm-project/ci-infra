@@ -13,6 +13,7 @@ from amd import (
     AMD_ROCM_BASE_REFRESH_STEP_KEY,
     AMD_ROCM_STACK_FILES,
     amd_dependencies,
+    amd_nightly,
     amd_step_redefined,
     build_amd_step_options,
     ensure_amd_stack_error_retry,
@@ -34,7 +35,7 @@ from utils_lib.docker_utils import (
     get_ecr_cache_registry,
     get_torch_nightly_image,
 )
-from global_config import amd_nightly, get_global_config
+from global_config import get_global_config
 from plugin.k8s_plugin import get_k8s_plugin
 from plugin.docker_plugin import DOCKER_CHECKOUT_MOUNT_PATH, get_docker_plugin
 from constants import AgentQueue, DeviceType

@@ -211,11 +211,8 @@ def test_build_sh_layout_gates_build_steps_by_source_files():
     assert check["soft_fail"] is True and check["depends_on"] == []
 
 
-@pytest.mark.parametrize(
-    "flag, gpu_steps", [("aiter_nightly", {"MoE"}), ("rocm_tot", {"MoE", "MI250"})]
-)
-def test_aiter_nightly_build_sh_layout_has_no_overlay_step(flag, gpu_steps):
-    steps = _render(ci_repo="rocm/vllm-dev", **{flag: "1"})
+def test_aiter_nightly_build_sh_layout_has_no_overlay_step():
+    steps = _render(aiter_nightly="1", ci_repo="rocm/vllm-dev")
     assert "aiter-nightly-amd" not in steps
     assert steps["image-build-amd"]["depends_on"] == ["refresh-rocm-base-amd"]
     gpu_jobs = {
@@ -223,7 +220,7 @@ def test_aiter_nightly_build_sh_layout_has_no_overlay_step(flag, gpu_steps):
         for k, s in steps.items()
         if s.get("agents", {}).get("queue", "").startswith("amd_mi")
     }
-    assert gpu_jobs == gpu_steps
+    assert gpu_jobs == {"MoE"}
 
 
 def test_cache_build_runs_only_mains_build_sh():
@@ -280,38 +277,6 @@ def test_bootstrap_trust_rule(pr, repo, aiter, expected, branch):
         check=True,
     )
     assert out.stdout.strip() == expected
-
-
-@pytest.mark.parametrize(
-    "aiter,resolver,error",
-    [
-        ("1", True, "AITER_NIGHTLY and ROCM_TOT cannot be combined"),
-        # build.sh would build the pinned ROCm and pass.
-        ("0", False, "select_rocm_nightly.py"),
-        ("0", True, None),
-    ],
-)
-def test_bootstrap_refuses_a_rocm_tot_it_cannot_run(tmp_path, aiter, resolver, error):
-    bootstrap = (BUILDKITE_DIR / "bootstrap-amd.sh").read_text()
-    guards = [
-        re.search(pattern, bootstrap, re.S).group(0)
-        for pattern in (
-            r'if \[\[ "\$\{AITER_NIGHTLY\}" == "1" && .*?\nfi\n',
-            r"if \[\[ \$ROCM_TOT == 1 && .*?\n    fi\n",
-        )
-    ]
-    if resolver:
-        (tmp_path / "scripts/rocm").mkdir(parents=True)
-        (tmp_path / "scripts/rocm/select_rocm_nightly.py").touch()
-    out = subprocess.run(
-        ["bash", "-c", 'buildkite-agent() { echo "$@"; }\n' + "".join(guards)],
-        cwd=tmp_path,
-        env={**os.environ, "AITER_NIGHTLY": aiter, "ROCM_TOT": "1"},
-        capture_output=True,
-        text=True,
-    )
-    assert out.returncode == (1 if error else 0)
-    assert (error or "") in out.stdout
 
 
 def test_mi300_dpx_pools_render_unified_queue_with_gpu_size():

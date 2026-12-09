@@ -139,16 +139,6 @@ def get_global_config():
     return config
 
 
-def amd_nightly(config: dict) -> Optional[str]:
-    """The flag of the scheduled AMD nightly this build is, if any: the newest
-    AITER (AITER_NIGHTLY) or ROCm (ROCM_TOT). Both run the same jobs."""
-    if config.get("aiter_nightly") == "1":
-        return "AITER_NIGHTLY"
-    if config.get("rocm_tot") == "1":
-        return "ROCM_TOT"
-    return None
-
-
 def _parse_only_step_keys(value: Optional[str]) -> Optional[FrozenSet[str]]:
     if value is None:
         return None

@@ -4,17 +4,17 @@ import os
 import shutil
 import subprocess
 import time
-from typing import Callable, Dict, FrozenSet, List, NoReturn, Optional, Tuple
+from typing import Dict, FrozenSet, List, NoReturn, Optional, Tuple
 
 import yaml
 
 from amd import (
     AMD_ALWAYS_RUN_STEP_KEYS,
-    ROCM_TOT_RESOLVER,
+    AMD_NIGHTLY_SCRIPTS,
+    amd_nightly,
     is_amd_device,
     is_amd_gpu_device,
     normalize_amd_depends_on,
-    rocm_build_layout,
     runs_in_aiter_nightly,
     runs_on,
 )
@@ -41,12 +41,7 @@ from constants import AgentQueue, Platform
 from recorder_switches import fnrec_enabled
 import runtime_shard
 import selector_gate
-from global_config import (
-    PLATFORM_ENV_VAR,
-    amd_nightly,
-    get_global_config,
-    init_global_config,
-)
+from global_config import PLATFORM_ENV_VAR, get_global_config, init_global_config
 from step import Step, group_steps, read_steps_from_job_dir
 import unblock_jobs
 
@@ -151,28 +146,17 @@ class PipelineGenerator:
             return
 
         platform = global_config["platform"]
-        aiter_nightly = global_config["aiter_nightly"] == "1"
         nightly_flag = amd_nightly(global_config)
-        if aiter_nightly and global_config["rocm_tot"] == "1":
-            # The ROCm tip-of-tree stack has no AITER nightly wheel.
-            _fail_generation("AITER_NIGHTLY and ROCM_TOT cannot be combined.")
         if nightly_flag and platform == Platform.CUDA:
             # TORCH_NIGHTLY also sets the platform to cuda (global_config.py).
             _fail_generation(
                 f"{nightly_flag} runs only AMD jobs, so it cannot be combined with "
                 f"{PLATFORM_ENV_VAR}=cuda or TORCH_NIGHTLY."
             )
-        if global_config["rocm_tot"] == "1" and not os.path.exists(ROCM_TOT_RESOLVER):
-            # Without it build.sh builds the pinned ROCm and the build would pass.
+        script = AMD_NIGHTLY_SCRIPTS.get(nightly_flag or "")
+        if script and not os.path.exists(script):
             _fail_generation(
-                f"ROCM_TOT needs vLLM's {ROCM_TOT_RESOLVER}, which picks the ROCm "
-                "nightly; this checkout has none."
-            )
-        if aiter_nightly and not rocm_build_layout():
-            # Without it the build would pass while testing the stock AITER.
-            _fail_generation(
-                "AITER nightly needs vLLM's .buildkite/scripts/rocm/build.sh, "
-                "which installs the AITER nightly wheel; this checkout has none."
+                f"{nightly_flag} needs vLLM's {script}; this checkout has none."
             )
         if platform:
             reason = (
@@ -186,9 +170,7 @@ class PipelineGenerator:
         for job_dir in global_config["job_dirs"]:
             steps.extend(read_steps_from_job_dir(job_dir))
         if nightly_flag:
-            nightly_keys = aiter_nightly_step_keys(
-                steps, is_amd_device if nightly_flag == "ROCM_TOT" else None
-            )
+            nightly_keys = aiter_nightly_step_keys(steps)
             # A rerun (VLLM_CI_ONLY_STEP_KEYS) runs only the jobs it names.
             run_keys = global_config["only_step_keys"] or nightly_keys
             try:
@@ -725,12 +707,11 @@ def select_steps_and_dependencies(
     return selected, frozenset(selected_step_keys)
 
 
-def aiter_nightly_step_keys(
-    steps: List[Step], runs_in: Optional[Callable[[Optional[str]], bool]] = None
-) -> FrozenSet[str]:
-    """The steps an AMD nightly runs: the AMD build steps and the AMD GPU jobs
-    on the devices `runs_in` accepts, by default the AITER arches."""
-    runs_in = runs_in or runs_in_aiter_nightly
+def aiter_nightly_step_keys(steps: List[Step]) -> FrozenSet[str]:
+    """The steps an AMD nightly runs: the AMD build steps and the AMD GPU jobs,
+    in the AITER nightly only on gfx942/gfx950."""
+    tot = get_global_config()["rocm_tot"] == "1"
+    runs_in = is_amd_device if tot else runs_in_aiter_nightly
     nightly_keys = set()
     for step in steps:
         key = step.key or _generate_step_key(step.label)

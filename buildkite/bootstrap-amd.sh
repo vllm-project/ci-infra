@@ -23,12 +23,6 @@ if [[ -z "${ROCM_TOT:-}" ]]; then
     ROCM_TOT=0
 fi
 
-# The ROCm tip-of-tree stack has no AITER nightly wheel; each nightly needs its own build.
-if [[ "${AITER_NIGHTLY}" == "1" && "${ROCM_TOT}" == "1" ]]; then
-    buildkite-agent annotate --style error "AITER_NIGHTLY and ROCM_TOT cannot be combined" || true
-    exit 1
-fi
-
 if [[ -z "${VLLM_CI_BRANCH:-}" ]]; then
     VLLM_CI_BRANCH="main"
 fi

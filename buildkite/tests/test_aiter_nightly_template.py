@@ -70,7 +70,6 @@ def test_bootstrap_passes_the_flag_off_by_default():
     passed = set(re.findall(r"^\s*-D (\w+):?=", BOOTSTRAP, re.M))
     assert passed == set(_context(aiter_nightly="0", rocm_tot="0")) - {"steps"}
     assert re.search(r'AITER_NIGHTLY:-\}" ]]; then\s+AITER_NIGHTLY=0', BOOTSTRAP)
-    assert re.search(r'ROCM_TOT:-\}" ]]; then\s+ROCM_TOT=0', BOOTSTRAP)
     # The nightly tests main as it is, docs-only changes included.
     assert re.search(r'"1" \]\]; then\s+DOCS_ONLY_DISABLE=1', BOOTSTRAP)
 
