@@ -108,7 +108,7 @@ def read_steps_from_job_dir(job_dir: str):
                         not step.working_dir
                         and global_config["github_repo_name"] == "vllm-project/vllm"
                     ):
-                        step.working_dir = "/vllm-workspace/tests"
+                        step.working_dir = "/vllm-workspace"
                     step.source_file_dependencies = getattr(
                         step, "source_file_dependencies", []
                     )
