@@ -39,10 +39,10 @@ from global_config import ONLY_STEP_KEYS_ENV_VAR
 # =========================================================================
 
 # device string -> family, by prefix (covers sized variants: h200_35gb,
-# b200-k8s, dgx-spark, mi300_4).
+# b200-k8s, dgx-spark, mi300_4, gfx1151).
 FAMILY_DEVICE_PREFIXES: dict[str, tuple[str, ...]] = {
     "cuda": ("h100", "h200", "a100", "b200", "b300", "gb300", "gh200", "dgx"),
-    "amd": ("mi",),
+    "amd": ("mi", "gfx"),
     "tpu": ("tpu",),
     # A prefix, so intel_gpu_k8s (the same Arc B70 cards, scheduled through
     # Kubernetes) and any later intel_gpu_* queue land in the family.
