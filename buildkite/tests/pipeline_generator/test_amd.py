@@ -200,6 +200,8 @@ def test_amd_cpu_step_gets_only_the_repo_wide_retries():
         ("mi355_dpx", AgentQueue.AMD_MI355_DPX, True, "1", False),
         ("mi300_dpx", AgentQueue.AMD_MI300_DPX, False, "1", True),
         ("mi300_dpx", AgentQueue.AMD_MI300_DPX, True, "1", True),
+        ("gfx1151", AgentQueue.AMD_GFX1151, False, "1", False),
+        ("gfx1201", AgentQueue.AMD_GFX1201, False, "1", False),
     ],
 )
 def test_direct_amd_gpu_steps_use_dind_flag(
@@ -229,6 +231,8 @@ def test_direct_amd_gpu_steps_use_dind_flag(
         "mi325_1": "MI325",
         "mi355_dpx": "MI355 DPX",
         "mi300_dpx": "MI300 DPX",
+        "gfx1151": "Strix Halo",
+        "gfx1201": "R9700",
     }[device]
     assert command_step.label == f":amd: ({tag}) AMD direct test"
     assert command_step.depends_on == ["image-build-amd"]
@@ -922,6 +926,12 @@ def test_amd_mirror_without_timeout_uses_standard_timeout(fake_global_config):
         ("LM Eval Small Models", "mi300_dpx_2", ":amd: (MI300 DPX) LM Eval Small Models"),
         ("LM Eval Small Models", "mi300_dpx_4", ":amd: (MI300 DPX) LM Eval Small Models"),
         (":amd: (MI355) Fusion E2E TP2", "mi355_2", ":amd: (MI355) Fusion E2E TP2"),
+        ("GPQA Eval (GPT-OSS)", "gfx1151", ":amd: (Strix Halo) GPQA Eval (GPT-OSS)"),
+        (
+            ":nvidia: (DGX Spark) GPQA Eval (GPT-OSS)",
+            "gfx1201",
+            ":amd: (R9700) GPQA Eval (GPT-OSS)",
+        ),
         (":docker: Refresh ROCm base", "amd_cpu", ":docker: Refresh ROCm base"),
     ],
 )
@@ -1045,6 +1055,8 @@ def test_amd_mirror_parallelism_override(fake_global_config, amd_parallelism, ex
         ("amd_cpu", True),
         ("mi300_2", True),
         ("mi355_8", True),
+        ("gfx1151", True),
+        ("gfx1201", True),
         ("h100", False),
         (None, False),
     ],
