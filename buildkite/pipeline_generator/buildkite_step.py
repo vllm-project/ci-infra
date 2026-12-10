@@ -455,6 +455,8 @@ def get_agent_queue(step: Step):
         return AgentQueue.B200
     elif step.device == DeviceType.B200_K8S:
         return AgentQueue.B200_K8S
+    elif step.device == DeviceType.B300:
+        return AgentQueue.B300_8
     elif step.device == DeviceType.INTEL_CPU:
         return AgentQueue.INTEL_CPU
     elif step.device == DeviceType.INTEL_HPU:
@@ -1798,9 +1800,10 @@ def _step_should_run(step: Step, list_file_diff: List[str]) -> bool:
     # The test selector's choice (selector_gate.py), prerequisites included.
     # Unlike only_step_keys it removes nothing: the rest are deferred, so
     # "Run more jobs" still offers them.
-    # AMD steps, native or mirrored, stay on the rules below.
-    if global_config.get("selector_step_keys") is not None and not is_amd_device(
-        step.device
+    # AMD steps, native or mirrored, join when VLLM_CI_SELECTOR_AMD=on applies
+    # (`selector_amd_applied`); otherwise they stay on the rules below.
+    if global_config.get("selector_step_keys") is not None and (
+        global_config.get("selector_amd_applied") or not is_amd_device(step.device)
     ):
         return step.key in global_config["selector_step_keys"]
     if step.key and (
