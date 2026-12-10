@@ -1352,20 +1352,7 @@ def _runtime_shard_mode(
             )
         ONE_JOB_REASONS[step_key] = f"{RUNTIME_SHARD_ENV_VAR}={mode}"
         return None
-    # What pytest reads its extra options from: the step's, then its mirror's.
-    env = dict(step.env or {})
-    env.update((amd or {}).get("env") or {})
-    reason = None
-    if step.num_nodes and step.num_nodes >= 2:
-        reason = "multi-node"
-    elif step.no_plugin:
-        reason = "no_plugin"
-    elif is_amd_device(step.device) and step.dind:
-        reason = "dind"
-    elif runtime_shard.split_commands(step.commands or []) is None:
-        reason = "commands aren't all plain pytest"
-    elif runtime_shard.unshardable(str(env.get("PYTEST_ADDOPTS", ""))):
-        reason = "`PYTEST_ADDOPTS` sets its own shards or pytest-xdist"
+    reason = _shard_refusal(step, amd)
     if reason:
         if by_default:
             ONE_JOB_REASONS[step_key] = reason
@@ -1376,6 +1363,83 @@ def _runtime_shard_mode(
             )
         return None
     return mode
+
+
+def _shard_refusal(step: Step, amd: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Why a step that wants shards can't have them, or None."""
+    # What pytest reads its extra options from: the step's, then its mirror's.
+    env = dict(step.env or {})
+    env.update((amd or {}).get("env") or {})
+    if step.num_nodes and step.num_nodes >= 2:
+        return "multi-node"
+    if step.no_plugin:
+        return "no_plugin"
+    if is_amd_device(step.device) and step.dind:
+        return "dind"
+    if runtime_shard.split_commands(step.commands or []) is None:
+        return "commands aren't all plain pytest"
+    if runtime_shard.unshardable(str(env.get("PYTEST_ADDOPTS", ""))):
+        return "`PYTEST_ADDOPTS` sets its own shards or pytest-xdist"
+    return None
+
+
+def _timing_requests(
+    group_steps: Dict[str, List[Step]],
+) -> List[Tuple[str, AgentQueue]]:
+    """The key and queue of each job convert_group_step_to_buildkite_step
+    plans shards for, by _runtime_shard_mode's checks, so runtime_shard reads
+    their timings at once. It decides only which reads are made early: a job
+    it leaves out reads its own, and a read no job asks for is dropped."""
+    global_config = get_global_config()
+    list_file_diff = global_config["list_file_diff"]
+    platform = global_config["platform"]
+    only_step_keys = global_config["only_step_keys"]
+
+    def shards(step: Step, amd: Optional[Dict[str, Any]] = None) -> bool:
+        return (
+            _automatic_shard_on(step, amd)
+            and _step_should_run(step, list_file_diff)
+            and not (_shard_by_default() and step.parallelism)
+            and _shard_refusal(step, amd) is None
+        )
+
+    requests = []
+    for steps in group_steps.values():
+        for step in steps:
+            step_key = step.key or _generate_step_key(step.label)
+            if is_amd_gpu_device(step.device):
+                if (
+                    runs_on(platform, step.device)
+                    and step.parallelism is None
+                    and shards(step)
+                ):
+                    requests.append((step_key, get_amd_agent_queue(step.device)))
+                continue
+            if (
+                step.device != DeviceType.A100
+                and runs_on(platform, step.device)
+                and (only_step_keys is None or step_key in only_step_keys)
+                and shards(step)
+            ):
+                requests.append((step_key, get_agent_queue(step)))
+            amd = (step.mirror or {}).get("amd")
+            amd_key = f"amd-{step_key}"
+            if (
+                amd
+                and "parallelism" not in amd
+                and runs_on(platform, amd.get("device"))
+                and (only_step_keys is None or amd_key in only_step_keys)
+            ):
+                mirror = step.model_copy(
+                    update={
+                        "commands": amd.get("commands") or step.commands,
+                        "no_plugin": amd.get("no_plugin", False),
+                        "num_nodes": amd.get("num_nodes", step.num_nodes),
+                    }
+                )
+                if shards(_get_amd_mirror_effective_step(mirror, amd), amd):
+                    requests.append((amd_key, get_amd_agent_queue(amd["device"])))
+    return requests
 
 
 def _shard_at_generation(
@@ -1456,6 +1520,21 @@ def _shard_at_generation(
 
 
 def convert_group_step_to_buildkite_step(
+    group_steps: Dict[str, List[Step]],
+) -> List[BuildkiteGroupStep]:
+    try:
+        requests = _timing_requests(group_steps)
+    except Exception as error:  # only saves time: never block the build on it
+        print(f"runtime-shard: timings read one step at a time ({error})")
+        requests = []
+    runtime_shard.expect_timings(requests)
+    try:
+        return _convert_group_steps(group_steps)
+    finally:
+        runtime_shard.expect_timings([])
+
+
+def _convert_group_steps(
     group_steps: Dict[str, List[Step]],
 ) -> List[BuildkiteGroupStep]:
     buildkite_group_steps = []
