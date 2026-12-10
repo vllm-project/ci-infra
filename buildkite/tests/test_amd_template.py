@@ -96,6 +96,7 @@ def test_amd_template_block_keys_and_dependencies(label, slug, dind, build_steps
     assert block["key"] == expected_key
     assert block["block"] == f"Run {label}"
     assert command["label"] == label
+    assert command["key"] == f"mi355_4-{slug}"
     assert command["depends_on"] == (
         expected_key
         if dind or build_steps
@@ -128,7 +129,33 @@ def _render(list_file_diff="", aiter_nightly="0", ci_repo="rocm/vllm-ci", **extr
         ],
     )
     steps = yaml.safe_load(rendered)[0]["steps"]
-    return {step.get("key", step.get("label")): step for step in steps}
+
+    def name(step):
+        # Test steps by label, the rest by key.
+        if step.get("command", "").endswith("run-amd-test.sh"):
+            return step["label"]
+        return step.get("key", step.get("label"))
+
+    return {name(step): step for step in steps}
+
+
+def test_only_step_keys_render_just_those_steps_ungated():
+    # A docs-only diff would gate every test step behind a block step.
+    steps = _render(list_file_diff="docs/a.md", only_step_keys=["mi300_1-moe"])
+    assert "MoE" in steps and "MI250" not in steps
+    assert not any(key.startswith("block-") for key in steps)
+    assert steps["MoE"]["key"] == "mi300_1-moe"
+    assert steps["MoE"]["depends_on"] == "image-build-amd"
+    assert {"refresh-rocm-base-amd", "image-build-amd"} <= set(steps)
+    assert "amd-unknown-step-keys" not in steps
+
+
+def test_unknown_only_step_keys_fail_the_build():
+    steps = _render(only_step_keys=["mi300_1-moe", "mi300_1-gone"])
+    assert "MoE" in steps
+    check = steps["amd-unknown-step-keys"]
+    assert "mi300_1-gone" in check["command"] and "mi300_1-moe" not in check["command"]
+    assert check["command"].endswith("exit 1")
 
 
 @pytest.mark.parametrize("ci_repo", ["rocm/vllm-ci", "rocm/vllm-dev"])
@@ -314,7 +341,9 @@ def test_mi300_dpx_pools_render_unified_queue_with_gpu_size():
     "pool,expected_count",
     [("mi300_dpx", "1"), ("mi300_dpx_2", "2"), ("mi300_dpx_4", "4")],
 )
-def test_mi300_dpx_expected_gpu_count_follows_pool_without_num_gpus(pool, expected_count):
+def test_mi300_dpx_expected_gpu_count_follows_pool_without_num_gpus(
+    pool, expected_count
+):
     """Without num_gpus, the render-device check must expect the pool's partition
     count. mi300_dpx_4 used to fall back to 1 and fail the exact-count check."""
     rendered = minijinja.render_str(
