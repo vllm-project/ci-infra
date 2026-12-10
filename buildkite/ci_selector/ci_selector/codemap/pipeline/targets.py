@@ -32,6 +32,9 @@ from ..shell import command_lines, join_continuations
 from .step import Step
 
 VAR_PREFIX_RE = re.compile(r"^\"?\$\{?\w+\}?\"?/")
+PARALLEL_JOB_VAR_RE = re.compile(
+    r"\$\$?(?:\{BUILDKITE_PARALLEL_JOB\}|BUILDKITE_PARALLEL_JOB(?!\w))"
+)
 
 FIND_XARGS_RE = re.compile(
     r"\bfind\s+(?P<dir>\S+)(?P<args>.*?)\|\s*xargs\b.*?\bpytest\b"
@@ -297,7 +300,7 @@ class CommandParser:
         elif flag == "--config-list-file":
             config_lists.append(value)
 
-    def _resolve_config_list(self, value: str) -> None:
+    def _resolve_single_config_list(self, value: str) -> str | None:
         resolved = self.resolve_path(value)
         if resolved is None:
             # The gsm8k harness resolves --config-list-file relative to the
@@ -310,6 +313,48 @@ class CommandParser:
                 if (self.repo / candidate).is_file():
                     resolved = candidate
                     break
+        return resolved
+
+    def _resolve_config_list(self, value: str) -> None:
+        if PARALLEL_JOB_VAR_RE.search(value):
+            found: list[str] = []
+            if self.step.parallelism and self.step.parallelism > 0:
+                for idx in range(self.step.parallelism):
+                    expanded = PARALLEL_JOB_VAR_RE.sub(str(idx), value)
+                    resolved = self._resolve_single_config_list(expanded)
+                    if resolved and resolved not in found:
+                        found.append(resolved)
+            else:
+                pattern = PARALLEL_JOB_VAR_RE.sub("[0-9]*", value)
+                bases = [self.cwd]
+                for t in self.out.targets:
+                    base = (
+                        t.path
+                        if not t.path.endswith(".py")
+                        else posixpath.dirname(t.path)
+                    )
+                    if base not in bases:
+                        bases.append(base)
+                for base in bases:
+                    glob_pat = (
+                        posixpath.normpath(posixpath.join(base, pattern))
+                        if base
+                        else posixpath.normpath(pattern)
+                    )
+                    for match in sorted(self.repo.glob(glob_pat)):
+                        if match.is_file():
+                            rel = match.relative_to(self.repo).as_posix()
+                            if rel not in found:
+                                found.append(rel)
+            if found:
+                for resolved in found:
+                    self.out.data_files.append(resolved)
+                    self.out.config_lists.append(resolved)
+                return
+            self._mark_dangling(value)
+            return
+
+        resolved = self._resolve_single_config_list(value)
         if resolved:
             self.out.data_files.append(resolved)
             self.out.config_lists.append(resolved)
