@@ -586,6 +586,21 @@ KERNREC_AMD_SKIP_STEPS = {
     "engine-preprocess-error-handling": "forks after GPU use",
 }
 
+# AMD devices the ROCm recorder stays off, and why. A PR build never arms it,
+# so a new device's first job under rocprofiler-sdk dispatch tracing would be
+# in the nightly. Back on once a recorded run of the device's steps passes.
+KERNREC_AMD_SKIP_DEVICES = {
+    DeviceType.AMD_GFX1151.value: "not yet run under rocprofiler-sdk",
+    DeviceType.AMD_GFX1201.value: "not yet run under rocprofiler-sdk",
+}
+
+
+def _amd_device(step: Step) -> Optional[str]:
+    """The AMD device the step runs on: its own, or its AMD mirror's."""
+    if is_amd_gpu_device(step.device):
+        return step.device
+    return ((step.mirror or {}).get("amd") or {}).get("device")
+
 
 def _kernrec_applies(step: Step, setup_profile: SetupProfile = "nvidia") -> bool:
     """Whether the step can load a backend-specific kernel recorder."""
@@ -595,6 +610,7 @@ def _kernrec_applies(step: Step, setup_profile: SetupProfile = "nvidia") -> bool
             and not (step.num_nodes and step.num_nodes > 1)
             and not (step.key or "").startswith(tuple(KERNREC_AMD_SKIP_STEP_PREFIXES))
             and step.key not in KERNREC_AMD_SKIP_STEPS
+            and _amd_device(step) not in KERNREC_AMD_SKIP_DEVICES
         )
     elif setup_profile == "none":
         enabled = False

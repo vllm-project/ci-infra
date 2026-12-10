@@ -138,6 +138,7 @@ def test_family_of_device_spot_checks():
     assert hardware.family_of_device("b300") == "cuda"
     assert hardware.family_of_device("gb300-slurm") == "cuda"
     assert hardware.family_of_device("mi300_4") == "amd"
+    assert hardware.family_of_device("gfx1201") == "amd"
     assert hardware.family_of_device("amd_cpu") == "cpu"
     assert hardware.family_of_device("intel_gpu") == "xpu"
     assert hardware.family_of_device("intel_gpu_k8s") == "xpu"

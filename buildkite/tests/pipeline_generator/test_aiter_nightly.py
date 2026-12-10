@@ -195,6 +195,8 @@ def build(fake_global_config, monkeypatch, tmp_path):
         ("mi355_4", True),
         ("mi355_dpx", True),
         ("mi250_1", False),
+        ("gfx1151", False),
+        ("gfx1201", False),
         ("zen5", False),  # an AMD CPU, but not the build lane
         ("h100", False),
         (None, False),
