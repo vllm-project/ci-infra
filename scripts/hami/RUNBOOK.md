@@ -52,6 +52,13 @@ Every other Pod                                 → default scheduler, whole car
   backlog starves the sharing node (and vice versa). Before scaling beyond a
   small pilot, run a second `agent-stack-k8s` Helm release on a dedicated
   shared queue.
+- **Cap CPU use on the shared queue's controller.** Shared Pods have no CPU
+  limit, and math and build libraries start one thread per host CPU, so a few
+  dozen Pods on one node oversubscribe its CPUs and every job slows down. On
+  the shared release, set `OMP_NUM_THREADS`, `MKL_NUM_THREADS`,
+  `OPENBLAS_NUM_THREADS` and `MAX_JOBS` to `8` on the job container
+  (`pod-spec-patch`), and keep `max-in-flight` at or below the number of jobs
+  the sharing nodes run without contention (`48` for two 8-GPU nodes).
 - **The agent token can register on the shared queue.** A cluster agent token
   set to *Selected queues* must list the shared queue too. Otherwise the
   controller still reserves jobs and creates Pods, but each Pod's agent exits at
@@ -135,8 +142,9 @@ kubectl get pods -n hami-system -o wide | grep "$NODE"          # hami-device-pl
 kubectl get pods -n gpu-operator -o wide | grep "$NODE" | grep device-plugin   # nothing
 ```
 
-**Done when** allocatable `nvidia.com/gpu` is 10 times the GPU count (80 on an
-8-GPU node), `hami-device-plugin` is Running on the node, and the operator's
+**Done when** allocatable `nvidia.com/gpu` is `deviceSplitCount` times the GPU
+count (6 in `values.yaml`, so 48 on an 8-GPU node), `hami-device-plugin` is
+Running on the node, and the operator's
 device-plugin Pod is gone from it.
 
 ## Step 4: smoke test
@@ -283,7 +291,7 @@ compared test by test against `main` shows no lost or newly skipped test.
 ## Rollback
 
 Hand the GPUs back to the stock device plugin first and remove the taint last.
-While HAMi's plugin still runs, the node advertises 10 shares per GPU; an
+While HAMi's plugin still runs, the node advertises 6 shares per GPU; an
 untainted node in that state takes ordinary whole-GPU Pods, and HAMi's plugin
 rejects them at start.
 
@@ -291,7 +299,7 @@ rejects them at start.
 kubectl cordon "$NODE"
 # wait for the shared Pods to finish, then:
 kubectl label node "$NODE" gpu- nvidia.com/gpu.deploy.device-plugin=true --overwrite
-# wait until allocatable nvidia.com/gpu is the physical GPU count (8), not 80:
+# wait until allocatable nvidia.com/gpu is the physical GPU count (8), not 48:
 kubectl get node "$NODE" -o jsonpath='{.status.allocatable.nvidia\.com/gpu}'
 kubectl taint node "$NODE" nvidia.com/gpu=hami:NoSchedule-
 kubectl uncordon "$NODE"

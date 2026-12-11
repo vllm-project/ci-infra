@@ -2,6 +2,8 @@
 # Operator. Tested on the B200 and H100 Kubernetes clusters. See RUNBOOK.md.
 scheduler:
   replicas: 2                        # leader election is on by default; with one replica, quota Pods created while it is down stay Pending for good
+  kubeQPS: 50                        # client default is 5 (burst 10); when many shared Pods are created at once, their bind calls queue behind that limit
+  kubeBurst: 100
   kubeScheduler:
     resources:
       requests: {cpu: 100m, memory: 128Mi}  # Burstable QoS so node pressure does not evict the scheduler first
@@ -10,7 +12,7 @@ scheduler:
       requests: {cpu: 100m, memory: 128Mi}
   defaultSchedulerPolicy:
     nodeSchedulerPolicy: spread       # binpack fills one sharing node before the next, so its jobs slow down while added nodes sit idle
-    gpuSchedulerPolicy: binpack      # default is spread; binpack keeps whole cards free for multi-GPU steps
+    gpuSchedulerPolicy: spread       # the chart default; binpack stacks small jobs on one card, where they slow each other while other cards sit idle
   admissionWebhook:
     failurePolicy: Fail              # a labelled Pod is refused at creation when HAMi is down, instead of hanging Pending
     objectSelector:
@@ -33,4 +35,5 @@ devicePlugin:
   # nvidiaHookPath: /usr/local/nvidia/toolkit/nvidia-cdi-hook
 devices:
   nvidia:
+    deviceSplitCount: 6              # shares per GPU (chart default 10); in a load test, more Pods than this on one card slowed all of them
     runtimeClassName: nvidia         # created by the GPU Operator; CI Pods already use it
