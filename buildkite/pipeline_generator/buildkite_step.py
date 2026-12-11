@@ -314,6 +314,9 @@ class BuildkiteCommandStep(BaseModel):
     # Not selected to run: left out of the pipeline and offered in the
     # "Run more jobs" input step instead (see split_deferred_steps).
     deferred: bool = Field(default=False, exclude=True)
+    # Runtime-sharding spec for deferred steps, planned lazily by unblock_jobs.py
+    # only if the step is picked from "Run more jobs".
+    deferred_shard: Optional[Dict[str, Any]] = Field(default=None, exclude=True)
 
     @computed_field
     def notify(self) -> List[Dict[str, Any]]:
@@ -1022,20 +1025,9 @@ def shard_coverage_check_step(
             if not packed:
                 continue
             plan = runtime_shard.unpack(packed)
-            steps[step.key] = [
-                {
-                    "position": planned["position"],
-                    "label": planned["label"],
-                    # Shown in the annotation, so a reader knows which command.
-                    "command": " ".join(["pytest"] + planned["args"]),
-                    "fallback": planned["fallback"],
-                    "owners": runtime_shard.owners(planned),
-                    # Only a terminal failure on a soft-fail step relaxes gaps;
-                    # a passed step still has to prove coverage.
-                    "soft_fail": bool(step.soft_fail),
-                }
-                for planned in plan["commands"]
-            ]
+            steps[step.key] = runtime_shard.coverage_commands(
+                plan, bool(step.soft_fail)
+            )
     if not steps:
         return None
     source_path = os.path.join(
@@ -1338,30 +1330,38 @@ def _runtime_shard_mode(
     step_key: str,
     list_file_diff: List[str],
     amd: Optional[Dict[str, Any]] = None,
+    deferred: bool = False,
 ) -> Optional[str]:
     """How to run a step that wants shards: "on" (as shards), "shadow" (one
     job, plus an annotation of the plan), or None (as usual). For an AMD
-    mirror, `step` is the mirror's effective step and `amd` its block."""
+    mirror, `step` is the mirror's effective step and `amd` its block.
+
+    When `deferred` is True, checks eligibility for a step that will be offered
+    in "Run more jobs" without touching ONE_JOB_REASONS or printing bootstrap
+    diagnostics.
+    """
     by_default = _shard_by_default()
     on = _automatic_shard_on(step, amd)
     if not by_default and not on:
         return None
-    if not _step_should_run(step, list_file_diff):
+    if not deferred and not _step_should_run(step, list_file_diff):
         return None
     if by_default and step.parallelism:
         # A fixed split, the step's own or the one its mirror inherits, runs
         # as it does without the default.
         return None
     if not on:
-        ONE_JOB_REASONS[step_key] = "opted out (`automatic_shard: false`)"
+        if not deferred:
+            ONE_JOB_REASONS[step_key] = "opted out (`automatic_shard: false`)"
         return None
     mode = os.getenv(RUNTIME_SHARD_ENV_VAR) or "on"
     if mode not in ("on", "shadow"):
-        if mode != "off":
-            print(
-                f"automatic_shard ignored on {step_key}: {RUNTIME_SHARD_ENV_VAR}={mode} is not on, shadow or off"
-            )
-        ONE_JOB_REASONS[step_key] = f"{RUNTIME_SHARD_ENV_VAR}={mode}"
+        if not deferred:
+            if mode != "off":
+                print(
+                    f"automatic_shard ignored on {step_key}: {RUNTIME_SHARD_ENV_VAR}={mode} is not on, shadow or off"
+                )
+            ONE_JOB_REASONS[step_key] = f"{RUNTIME_SHARD_ENV_VAR}={mode}"
         return None
     # What pytest reads its extra options from: the step's, then its mirror's.
     env = dict(step.env or {})
@@ -1378,15 +1378,39 @@ def _runtime_shard_mode(
     elif runtime_shard.unshardable(str(env.get("PYTEST_ADDOPTS", ""))):
         reason = "`PYTEST_ADDOPTS` sets its own shards or pytest-xdist"
     if reason:
-        if by_default:
-            ONE_JOB_REASONS[step_key] = reason
-        else:
-            print(
-                f"automatic_shard ignored on {step_key}: only single-node, non-dind "
-                "steps whose test commands are all plain pytest can be sharded"
-            )
+        if not deferred:
+            if by_default:
+                ONE_JOB_REASONS[step_key] = reason
+            else:
+                print(
+                    f"automatic_shard ignored on {step_key}: only single-node, non-dind "
+                    "steps whose test commands are all plain pytest can be sharded"
+                )
         return None
     return mode
+
+
+def _deferred_shard_spec(
+    step: Step,
+    queue: AgentQueue,
+    mode: str,
+    timeout_in_minutes: Optional[int],
+    setup_profile: SetupProfile,
+    amd_commands: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Minimal spec written into deferred_steps.json so unblock_jobs.py can
+    plan and apply runtime shards only if the step is picked."""
+    spec: Dict[str, Any] = {
+        "mode": mode,
+        "queue": queue.value,
+        "commands": list(step.commands or []),
+        "working_dir": step.working_dir,
+        "timeout_in_minutes": timeout_in_minutes,
+        "checkout": _fnrec_checkout_path(step, setup_profile),
+    }
+    if amd_commands is not None:
+        spec["amd_commands"] = list(amd_commands)
+    return spec
 
 
 def _shard_at_generation(
@@ -1435,35 +1459,15 @@ def _shard_at_generation(
         runtime_shard.annotate(step_key, text, "warning")
     if result is None or result["shards"] < 2:
         return None
-    env = dict(env or {})
-    # pytest-shard, installed in the image for fixed shards, would print its
-    # own "Running N items in this shard" over this plan's selection.
-    env["PYTEST_ADDOPTS"] = (
-        f"{env.get('PYTEST_ADDOPTS', '')} -p no:pytest-shard"
-        f" -p {runtime_shard.PLUGIN_MODULE}"
-    ).strip()
-    plan = {"shards": result["shards"], "commands": result["commands"], "key": step_key}
-    env[runtime_shard.PLAN_ENV] = runtime_shard.pack(plan)
-    env[runtime_shard.PLUGIN_ENV] = runtime_shard.plugin_source()
-    commands = list(commands)
-    count = len(step.commands or [])
-    for planned in result["commands"]:
-        # The job's line for a step command follows its "Command (i/n)" header.
-        header = f"+++ :test_tube: Command ({planned['position'] + 1}/{count}):"
-        at = next(
-            (
-                i
-                for i, c in enumerate(commands)
-                if c.startswith("echo ") and header in c
-            ),
-            None,
-        )
-        if at is not None and at + 1 < len(commands):
-            commands[at + 1] = runtime_shard.guard(
-                commands[at + 1], planned, result["shards"]
-            )
     checkout = _fnrec_checkout_path(step, setup_profile)
-    return result["shards"], runtime_shard.shard_job_setup(checkout) + commands, env
+    return runtime_shard.apply_plan(
+        step_key,
+        result,
+        len(step.commands or []),
+        commands,
+        env,
+        checkout,
+    )
 
 
 def convert_group_step_to_buildkite_step(
@@ -1553,6 +1557,19 @@ def convert_group_step_to_buildkite_step(
                     recorded_step=step,
                 )
                 amd_step.deferred = not _step_should_run(step, list_file_diff)
+                if amd_step.deferred and step.parallelism is None:
+                    deferred_mode = _runtime_shard_mode(
+                        step, step_key, list_file_diff, deferred=True
+                    )
+                    if deferred_mode:
+                        amd_step.deferred_shard = _deferred_shard_spec(
+                            step,
+                            get_amd_agent_queue(step.device),
+                            deferred_mode,
+                            step.timeout_in_minutes,
+                            "amd",
+                            amd_commands=amd_commands,
+                        )
                 amd_hardware_steps.append(amd_step)
                 continue
 
@@ -1678,6 +1695,18 @@ def convert_group_step_to_buildkite_step(
                     buildkite_step.artifact_paths,
                     [runtime_shard.COVERAGE_ARTIFACT_PATH],
                 )
+            if buildkite_step.deferred and include_step:
+                deferred_mode = _runtime_shard_mode(
+                    step, step_key, list_file_diff, deferred=True
+                )
+                if deferred_mode:
+                    buildkite_step.deferred_shard = _deferred_shard_spec(
+                        step,
+                        get_agent_queue(step),
+                        deferred_mode,
+                        step.timeout_in_minutes,
+                        "nvidia",
+                    )
             if include_step:
                 group_steps_list.append(buildkite_step)
 
@@ -1799,6 +1828,23 @@ def convert_group_step_to_buildkite_step(
                     _get_amd_mirror_effective_step(step, amd),
                     list_file_diff,
                 )
+                if amd_step.deferred and "parallelism" not in amd:
+                    deferred_mode = _runtime_shard_mode(
+                        _get_amd_mirror_effective_step(amd_command_step, amd),
+                        amd_key,
+                        list_file_diff,
+                        amd,
+                        deferred=True,
+                    )
+                    if deferred_mode:
+                        amd_step.deferred_shard = _deferred_shard_spec(
+                            amd_command_step,
+                            get_amd_agent_queue(amd["device"]),
+                            deferred_mode,
+                            amd.get("timeout_in_minutes"),
+                            "amd",
+                            amd_commands=amd_commands,
+                        )
                 amd_hardware_steps.append(amd_step)
 
         if group_steps_list:

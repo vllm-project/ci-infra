@@ -48,9 +48,10 @@ import urllib.parse
 import urllib.request
 import zlib
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
-from constants import AgentQueue
+if TYPE_CHECKING:
+    from constants import AgentQueue
 
 TIMINGS_URL = "https://ci.vllm.ai/api/timings/latest"
 # When a step moves to the dedicated HAMi queue, main has no passing builds on
@@ -346,7 +347,9 @@ def discover(command: str, cwd: str, root: str) -> Dict:
     return {"files": files, "selected": selected}
 
 
-def fetch_timings(step_key: str, queue: AgentQueue) -> Optional[Dict]:
+def fetch_timings(
+    step_key: str, queue: Union["AgentQueue", str]
+) -> Optional[Dict]:
     """Main's per-file medians for the step on `queue`, with per-test medians
     for the files over one shard's budget; None if the endpoint has none or is
     down.
@@ -370,7 +373,7 @@ def fetch_timings(step_key: str, queue: AgentQueue) -> Optional[Dict]:
         return None
     query = {
         "stepKey": step_key,
-        "queue": queue.value,
+        "queue": queue.value if hasattr(queue, "value") else str(queue),
         "testsOverMs": (MAX_SHARD_SECONDS - MAX_SETUP_SECONDS) * 1000,
     }
     url = TIMINGS_URL + "?" + urllib.parse.urlencode(query)
@@ -911,7 +914,7 @@ def plan_step(
     commands: List[str],
     working_dir: Optional[str],
     root: str,
-    queue: AgentQueue,
+    queue: Union["AgentQueue", str],
     timeout_in_minutes: Optional[int] = None,
 ) -> Tuple[Optional[Dict], str]:
     """Plan an enrolled step from the checkout at `root`.
@@ -1072,6 +1075,75 @@ def shard_job_setup(checkout: str) -> List[str]:
         # pytest ...) doesn't replace. It exits 0: a failed copy only warns.
         f"python3 {PLUGIN_DIR}/{PLUGIN_MODULE}.py",
         f'export {COVERAGE_DIR_ENV}="{checkout}/{COVERAGE_DIR}"',
+    ]
+
+
+def apply_plan(
+    step_key: str,
+    result: Dict[str, Any],
+    raw_command_count: int,
+    commands: List[str],
+    env: Optional[Dict[str, str]],
+    checkout: str,
+) -> Tuple[int, List[str], Dict[str, str]]:
+    """Turn a step's prepared commands and env into one parallel job per shard.
+
+    Args:
+        step_key: The step's key.
+        result: A plan from `plan_step()` with `shards >= 2`.
+        raw_command_count: Number of commands declared in the step's YAML,
+            matching the `Command (i/n)` headers in `commands`.
+        commands: Prepared commands for the job.
+        env: Existing job environment variables, or None.
+        checkout: Path to the Buildkite checkout inside the job container.
+
+    Returns:
+        (shards, sharded_commands, env).
+    """
+    env = dict(env or {})
+    # pytest-shard, installed in the image for fixed shards, would print its
+    # own "Running N items in this shard" over this plan's selection.
+    env["PYTEST_ADDOPTS"] = (
+        f"{env.get('PYTEST_ADDOPTS', '')} -p no:pytest-shard"
+        f" -p {PLUGIN_MODULE}"
+    ).strip()
+    plan = {"shards": result["shards"], "commands": result["commands"], "key": step_key}
+    env[PLAN_ENV] = pack(plan)
+    env[PLUGIN_ENV] = plugin_source()
+    sharded_commands = list(commands)
+    for planned in result["commands"]:
+        # The job's line for a step command follows its "Command (i/n)" header.
+        header = f"+++ :test_tube: Command ({planned['position'] + 1}/{raw_command_count}):"
+        at = next(
+            (
+                i
+                for i, c in enumerate(sharded_commands)
+                if c.startswith("echo ") and header in c
+            ),
+            None,
+        )
+        if at is not None and at + 1 < len(sharded_commands):
+            sharded_commands[at + 1] = guard(
+                sharded_commands[at + 1], planned, result["shards"]
+            )
+    return result["shards"], shard_job_setup(checkout) + sharded_commands, env
+
+
+def coverage_commands(plan: Dict[str, Any], soft_fail: bool) -> List[Dict[str, Any]]:
+    """Command metadata a shard coverage check needs for one sharded step."""
+    return [
+        {
+            "position": planned["position"],
+            "label": planned["label"],
+            # Shown in the annotation, so a reader knows which command.
+            "command": " ".join(["pytest"] + planned["args"]),
+            "fallback": planned["fallback"],
+            "owners": owners(planned),
+            # Only a terminal failure on a soft-fail step relaxes gaps;
+            # a passed step still has to prove coverage.
+            "soft_fail": soft_fail,
+        }
+        for planned in plan["commands"]
     ]
 
 
