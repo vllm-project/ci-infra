@@ -52,6 +52,13 @@ Every other Pod                                 → default scheduler, whole car
   backlog starves the sharing node (and vice versa). Before scaling beyond a
   small pilot, run a second `agent-stack-k8s` Helm release on a dedicated
   shared queue.
+- **The agent token can register on the shared queue.** A cluster agent token
+  set to *Selected queues* must list the shared queue too. Otherwise the
+  controller still reserves jobs and creates Pods, but each Pod's agent exits at
+  registration with `401 Unauthorized: The token does not allow registration to
+  this queue`, and the controller removes the Job when its 60 s reservation
+  deadline passes. In Buildkite: Agents > cluster > Agent Tokens > Edit >
+  Queue access.
 
 ## Step 1: take the node out of CI
 
@@ -59,13 +66,14 @@ Every other Pod                                 → default scheduler, whole car
 NODE=<node>
 kubectl cordon "$NODE"
 # Wait until no CI Pod is left on the node.
-kubectl get pods -n buildkite --field-selector spec.nodeName="$NODE"
+kubectl get pods -A -l buildkite.com/job-uuid --field-selector spec.nodeName="$NODE"
 ```
 
-Running jobs finish on their own; cordoning only stops new ones.
+Running jobs finish on their own; cordoning only stops new ones. List CI Pods
+by the `buildkite.com/job-uuid` label in every namespace: a pool with isolated
+jobs runs them outside `buildkite`.
 
-**Done when** the node shows `SchedulingDisabled` and the `buildkite` namespace
-has no Pods on it.
+**Done when** the node shows `SchedulingDisabled` and no CI Pod is left on it.
 
 ## Step 2: check the toolkit, then install HAMi
 
@@ -83,9 +91,9 @@ has no Pods on it.
 2. If `kubectl get pods -n hami-system` already lists `hami-scheduler` Pods,
    HAMi is installed: skip the install below. Compare `helm get values hami -n hami-system`
    against [`values.yaml`](values.yaml) (with `nvidiaHookPath` uncommented if
-   check 1 needed it). When any required setting differs — such as
+   check 1 needed it). When any required setting differs (such as
    `nvidiaHookPath`, `devicePlugin.tolerations` (including `vllm.ci/quarantine`),
-   or container `resources` — run:
+   or container `resources`), run:
    ```bash
    helm upgrade hami hami --repo https://project-hami.github.io/HAMi --version 2.11.1 -n hami-system -f values.yaml --wait
    ```
@@ -194,7 +202,18 @@ kubectl get ds -n <namespace> <name> -o json \
   | kubectl replace -f -
 ```
 
-The patch rolls that DaemonSet's Pods on every node. Then:
+The patch rolls that DaemonSet's Pods on every node.
+
+Before uncordoning, cancel any build that still has jobs waiting on the shared
+queue from an earlier attempt, or let it finish if you want its results. Those
+jobs' Pods wait Pending for a `gpu=on` node, and the moment this node is
+uncordoned they all land on it at once:
+
+```bash
+kubectl get pods -A -l vllm.ci/gpu-sharing=hami --field-selector status.phase=Pending
+```
+
+Then:
 
 ```bash
 kubectl taint node "$NODE" nvidia.com/gpu=hami:NoSchedule
@@ -263,12 +282,18 @@ compared test by test against `main` shows no lost or newly skipped test.
 
 ## Rollback
 
+Hand the GPUs back to the stock device plugin first and remove the taint last.
+While HAMi's plugin still runs, the node advertises 10 shares per GPU; an
+untainted node in that state takes ordinary whole-GPU Pods, and HAMi's plugin
+rejects them at start.
+
 ```bash
 kubectl cordon "$NODE"
 # wait for the shared Pods to finish, then:
-kubectl taint node "$NODE" nvidia.com/gpu=hami:NoSchedule-
 kubectl label node "$NODE" gpu- nvidia.com/gpu.deploy.device-plugin=true --overwrite
-# the GPU Operator's device plugin returns on its own; check allocatable is the GPU count again
+# wait until allocatable nvidia.com/gpu is the physical GPU count (8), not 80:
+kubectl get node "$NODE" -o jsonpath='{.status.allocatable.nvidia\.com/gpu}'
+kubectl taint node "$NODE" nvidia.com/gpu=hami:NoSchedule-
 kubectl uncordon "$NODE"
 # last sharing node in the cluster only:
 helm uninstall hami -n hami-system && kubectl delete ns hami-system
@@ -277,7 +302,11 @@ helm uninstall hami -n hami-system && kubectl delete ns hami-system
 Remove the step opt-ins from the generator first **and wait for (or cancel)
 every already-uploaded build whose pipeline still carries the HAMi Pod spec**
 before removing the last sharing node: a job behind a dependency step can
-become runnable later and stay Pending for a node that no longer exists. HAMi
+become runnable later and stay Pending for a node that no longer exists. When
+the node goes back to ordinary CI only for a while (to relieve a queue
+backlog), the generator change can stay, but its Pending jobs wait until a
+sharing node returns; cancel those builds before converting a node again
+(step 5). HAMi
 leaves `/usr/local/vgpu/` and `/var/run/hami` on the node's disk; both are
 inert.
 
@@ -321,10 +350,12 @@ like its peers, and a drilled quarantine on the node ends `returned`.
 
 ## Quick checklist
 
+- [ ] Agent token's queue access includes the shared queue (prerequisites)
 - [ ] Node cordoned and empty of CI Pods (step 1)
 - [ ] Toolkit checked on this node; HAMi installed or upgraded with `values.yaml`, 2 scheduler replicas (step 2)
 - [ ] Node labelled `gpu=on` and `nvidia.com/gpu.deploy.device-plugin=false`, advertising 10 per GPU (step 3)
 - [ ] Smoke Pod saw its 40000 MiB quota (step 4)
+- [ ] No stale shared-queue jobs waiting before uncordon (step 5)
 - [ ] Needed DaemonSets tolerate the taint; taint `nvidia.com/gpu=hami:NoSchedule` on, then uncordoned (step 5)
 - [ ] Steps opted in with measured quotas, staging build compared with `main` (step 6)
 - [ ] Reader DaemonSet and admission policy applied; the node reports fabric and probe readings (What changes for monitoring)
