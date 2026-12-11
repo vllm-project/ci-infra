@@ -195,6 +195,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             for path, what in sorted(d.kernel_files.items()):
                 print(f"kernels:   {path}: {what}", file=sys.stderr)
+            for warning in d.kernel_warnings:
+                print(f"kernels: warning: {warning}", file=sys.stderr)
         if d.library_note:
             print(f"libraries: {d.library_note}", file=sys.stderr)
         elif d.bumped:
@@ -331,6 +333,7 @@ def explain(state, sel, d) -> dict:
         "coverage": {"note": d.coverage_note, "reasons": dict(d.reasons)},
         "kernels": {
             "note": d.kernel_note,
+            "warnings": list(d.kernel_warnings),
             "pair": d.kernel_pair,
             "reasons": dict(d.kernel_reasons),
             "files": dict(d.kernel_files),

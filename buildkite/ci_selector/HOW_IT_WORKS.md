@@ -25,11 +25,11 @@ For example, changing a CUDA kernel connects the diff to its compiled symbols, t
 
 ## What runs in CI
 
-The selector runs on PR and branch builds; `main` builds compare against their parent commit. Image builds and other prerequisites are included automatically. **AMD jobs still use the old path-based rules.**
+The selector runs on PR and branch builds; `main` builds compare against their parent commit. Image builds and other prerequisites are included automatically. **AMD jobs are governed by `VLLM_CI_SELECTOR_AMD`** (`shadow` by default — loading ROCm kernel recordings and logging what the selector would pick while keeping path-based rules; `on` to select AMD jobs with fail-open guardrails for `amd_run_all_patterns`, ROCm stack files, and AMD runtime scripts; `off` to disable).
 
 Release, nightly, run-all, docs-only, and explicitly selected builds (`VLLM_CI_ONLY_STEP_KEYS`) keep the pipeline's existing rules. Selector failures, timeouts, or unknown job keys also fall back to those rules.
 
-`VLLM_CI_SELECTOR=shadow` records a decision without applying it; `off` disables the selector.
+`VLLM_CI_SELECTOR=shadow` records a decision without applying it; `off` disables the selector. `VLLM_CI_SELECTOR_AMD=on|shadow|off` controls AMD selection independently.
 
 ## Check or override a decision
 

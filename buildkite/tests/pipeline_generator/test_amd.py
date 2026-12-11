@@ -202,6 +202,8 @@ def test_amd_cpu_step_gets_only_the_repo_wide_retries():
         ("mi355_dpx", AgentQueue.AMD_MI355_DPX, True, "1", False),
         ("mi300_dpx", AgentQueue.AMD_MI300_DPX, False, "1", True),
         ("mi300_dpx", AgentQueue.AMD_MI300_DPX, True, "1", True),
+        ("gfx1151", AgentQueue.AMD_GFX1151, False, "1", False),
+        ("gfx1201", AgentQueue.AMD_GFX1201, False, "1", False),
     ],
 )
 def test_direct_amd_gpu_steps_use_dind_flag(
@@ -231,6 +233,8 @@ def test_direct_amd_gpu_steps_use_dind_flag(
         "mi325_1": "MI325",
         "mi355_dpx": "MI355 DPX",
         "mi300_dpx": "MI300 DPX",
+        "gfx1151": "Strix Halo",
+        "gfx1201": "R9700",
     }[device]
     assert command_step.label == f":amd: ({tag}) AMD direct test"
     assert command_step.depends_on == ["image-build-amd"]
@@ -924,6 +928,12 @@ def test_amd_mirror_without_timeout_uses_standard_timeout(fake_global_config):
         ("LM Eval Small Models", "mi300_dpx_2", ":amd: (MI300 DPX) LM Eval Small Models"),
         ("LM Eval Small Models", "mi300_dpx_4", ":amd: (MI300 DPX) LM Eval Small Models"),
         (":amd: (MI355) Fusion E2E TP2", "mi355_2", ":amd: (MI355) Fusion E2E TP2"),
+        ("GPQA Eval (GPT-OSS)", "gfx1151", ":amd: (Strix Halo) GPQA Eval (GPT-OSS)"),
+        (
+            ":nvidia: (DGX Spark) GPQA Eval (GPT-OSS)",
+            "gfx1201",
+            ":amd: (R9700) GPQA Eval (GPT-OSS)",
+        ),
         (":docker: Refresh ROCm base", "amd_cpu", ":docker: Refresh ROCm base"),
     ],
 )
@@ -1047,6 +1057,8 @@ def test_amd_mirror_parallelism_override(fake_global_config, amd_parallelism, ex
         ("amd_cpu", True),
         ("mi300_2", True),
         ("mi355_8", True),
+        ("gfx1151", True),
+        ("gfx1201", True),
         ("h100", False),
         (None, False),
     ],
@@ -1108,6 +1120,51 @@ def test_amd_run_all_off_keeps_dependency_rules(fake_global_config):
     assert not buildkite_step._step_should_run(
         native, fake_global_config["list_file_diff"]
     )
+
+
+def test_step_amd_run_all_excludes_leave_those_files_to_its_dependencies(
+    fake_global_config,
+):
+    fake_global_config.update(
+        amd_run_all=True,
+        amd_run_all_patterns=["csrc/", "requirements/rocm.txt"],
+        amd_run_all_exclude_patterns=["csrc/cpu/"],
+    )
+    (_, native) = _mirrored_and_native()
+    scoped = native.model_copy(
+        update={
+            "amd_run_all_exclude_patterns": ["csrc/"],
+            "source_file_dependencies": ["tests/amd/", "csrc/kimi_k3/"],
+        }
+    )
+    run = buildkite_step._step_should_run
+
+    assert run(native, ["csrc/sampler.cu"]), "without the field: every csrc/ file"
+    assert not run(scoped, ["csrc/sampler.cu"]), "a kernel it does not list"
+    assert run(scoped, ["csrc/kimi_k3/fused_kda_chunk_kernel_rocm.cu"]), "one it lists"
+    assert run(scoped, ["csrc/sampler.cu", "requirements/rocm.txt"]), "other patterns"
+
+
+def test_a_mirror_sets_its_own_amd_run_all_excludes(fake_global_config):
+    fake_global_config.update(amd_run_all=True, amd_run_all_patterns=["csrc/"])
+    (mirrored, _) = _mirrored_and_native()
+    amd = {
+        **mirrored.mirror["amd"],
+        "amd_run_all_exclude_patterns": ["csrc/"],
+        "source_file_dependencies": ["csrc/kimi_k3/"],
+    }
+    effective = buildkite_step._get_amd_mirror_effective_step
+    run = buildkite_step._step_should_run
+
+    assert run(effective(mirrored, mirrored.mirror["amd"]), ["csrc/sampler.cu"])
+    assert not run(effective(mirrored, amd), ["csrc/sampler.cu"])
+    assert run(effective(mirrored, amd), ["csrc/kimi_k3/x.cu"]), "one it lists"
+    on_step = mirrored.model_copy(update={"amd_run_all_exclude_patterns": ["csrc/"]})
+    assert not run(effective(on_step, mirrored.mirror["amd"]), ["csrc/sampler.cu"]), (
+        "the step's own carry to its mirror"
+    )
+    with pytest.raises(ValueError, match="amd_run_all_exclude_patterns must be a list"):
+        effective(mirrored, {**amd, "amd_run_all_exclude_patterns": "csrc/"})
 
 
 def test_cuda_only_run_all_runs_cuda_steps_and_leaves_amd_to_its_own_rules(

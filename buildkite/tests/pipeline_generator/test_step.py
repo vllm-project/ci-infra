@@ -1388,6 +1388,32 @@ PRECOMMIT_PASSED = [{"name": "pre-commit", "status": "completed", "conclusion": 
 PRECOMMIT_FAILED = [{"name": "pre-commit", "status": "completed", "conclusion": "failure"}]
 
 
+def test_the_precommit_gate_reads_the_job_that_ran_pre_commit(monkeypatch):
+    # The `pre-commit` check is a relay job on a GitHub-hosted runner that can
+    # wait long for a runner; `run / pre-commit` already holds the result.
+    relay_queued = {"name": "pre-commit", "status": "queued", "conclusion": None}
+    real_passed = {"name": "run / pre-commit", "status": "completed", "conclusion": "success"}
+    code, slept, _, _ = _run_precommit_gate(monkeypatch, [relay_queued, real_passed])
+    assert code == 0 and slept == 0
+
+
+def test_the_precommit_gate_fails_when_the_job_that_ran_pre_commit_failed(monkeypatch):
+    relay_queued = {"name": "pre-commit", "status": "queued", "conclusion": None}
+    real_failed = {"name": "run / pre-commit", "status": "completed", "conclusion": "failure"}
+    code, _, annotations, _ = _run_precommit_gate(monkeypatch, [relay_queued, real_failed])
+    assert code and "pre-commit check failed" in code and "failed" in annotations[0]
+
+
+def test_the_precommit_gate_waits_while_neither_pre_commit_check_has_finished(monkeypatch, capsys):
+    both_running = [
+        {"name": "run / pre-commit", "status": "in_progress", "conclusion": None},
+        {"name": "pre-commit", "status": "queued", "conclusion": None},
+    ]
+    code, slept, _, _ = _run_precommit_gate(monkeypatch, both_running, PRECOMMIT_PASSED)
+    assert code == 0 and slept == buildkite_step.PRECOMMIT_WAIT_INTERVAL
+    assert "(status: in_progress)" in capsys.readouterr().out
+
+
 def test_the_precommit_gate_polls_through_a_github_outage(monkeypatch, capsys):
     # GitHub 500s and a dropped connection are no answer: the gate keeps
     # polling instead of failing and blocking every test after it.

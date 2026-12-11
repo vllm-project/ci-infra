@@ -226,6 +226,13 @@ AMD_DEVICE_CONFIGS = {
     DeviceType.AMD_MI355_2.value: AmdDeviceConfig(AgentQueue.AMD_MI355_2, 2, "gfx950"),
     DeviceType.AMD_MI355_4.value: AmdDeviceConfig(AgentQueue.AMD_MI355_4, 4, "gfx950"),
     DeviceType.AMD_MI355_8.value: AmdDeviceConfig(AgentQueue.AMD_MI355_8, 8, "gfx950"),
+    DeviceType.AMD_GFX1151.value: AmdDeviceConfig(AgentQueue.AMD_GFX1151, 1, "gfx1151"),
+    DeviceType.AMD_GFX1201.value: AmdDeviceConfig(AgentQueue.AMD_GFX1201, 1, "gfx1201"),
+}
+
+AMD_RDNA_LABEL_TAGS = {
+    DeviceType.AMD_GFX1151.value: "Strix Halo",
+    DeviceType.AMD_GFX1201.value: "R9700",
 }
 
 
@@ -308,8 +315,11 @@ _LABEL_HARDWARE_PREFIX = re.compile(r"^:[a-z0-9_+-]+: \([^)]*\) ")
 def get_amd_label_tag(device: Optional[str]) -> str:
     """The hardware tag of an AMD GPU label: "<FAMILY> DPX" for any *_dpx*
     device ("mi300_dpx" -> "MI300 DPX", "mi300_dpx_2" -> "MI300 DPX"), else the
-    pool's family ("mi300_1" -> "MI300"); empty for non-GPU devices."""
+    pool's family ("mi300_1" -> "MI300"); the product name for an RDNA device
+    ("gfx1201" -> "R9700"); empty for non-GPU devices."""
     value = _device_value(device) or ""
+    if value in AMD_RDNA_LABEL_TAGS:
+        return AMD_RDNA_LABEL_TAGS[value]
     if not value.startswith("mi"):
         return ""
     parts = value.split("_")
