@@ -389,6 +389,37 @@ HAMI_GPUMEM_MIB = {
     "kimi-k3-unit-tests-b200": 6144,
     "kernels-mhc-test-b200": 4096,
     "kernels-b200": 90000,
+    # Multi-GPU staging sweep (all eligible <=90 GiB/GPU B200 multi-GPU steps)
+    "fusion-e2e-tp2-b200": 90000,
+    "kernels-fusedmoe-layer-test-2-b200s": 24576,
+    "preload-mooncake-store-2xb200": 65536,
+    "qwen3-5-unit-tests-b200": 8192,
+    "gemm-rs-ar-2xb200": 8192,
+    "weight-reload-refit-2gpu": 90000,
+    "dsv41-nvidia-kernels-4xb200": 12288,
+    "glm5next-nvidia-specialized-decode-4xb200": 24576,
+    "shardq-metadata-b200": 4096,
+    "multi-modal-flashinfer-autotuning": 90000,
+    "ergo-mega-moe-test-b200": 32768,
+    "nemotron-shortcut-unit-tests-b200": 90000,
+}
+
+# Steps whose quota was staged on more than one GPU, with that GPU count. Every
+# other listed step was staged on one. A step whose GPU count changes keeps
+# whole cards until it is staged again.
+HAMI_GPUS = {
+    "fusion-e2e-tp2-b200": 2,
+    "kernels-fusedmoe-layer-test-2-b200s": 2,
+    "preload-mooncake-store-2xb200": 2,
+    "qwen3-5-unit-tests-b200": 2,
+    "gemm-rs-ar-2xb200": 2,
+    "weight-reload-refit-2gpu": 2,
+    "dsv41-nvidia-kernels-4xb200": 4,
+    "glm5next-nvidia-specialized-decode-4xb200": 4,
+    "shardq-metadata-b200": 2,
+    "multi-modal-flashinfer-autotuning": 2,
+    "ergo-mega-moe-test-b200": 4,
+    "nemotron-shortcut-unit-tests-b200": 2,
 }
 
 
@@ -400,12 +431,12 @@ def uses_b200_hami(step: Step) -> bool:
 
     Returns:
         True when `step` targets `b200-k8s`, is listed in `HAMI_GPUMEM_MIB`,
-        and requests the single-GPU layout its quota was staged at.
+        and requests the exact GPU count its quota was staged at.
     """
     return (
         step.device == DeviceType.B200_K8S
         and step.key in HAMI_GPUMEM_MIB
-        and (step.num_devices or 1) == 1
+        and (step.num_devices or 1) == HAMI_GPUS.get(step.key, 1)
     )
 
 
