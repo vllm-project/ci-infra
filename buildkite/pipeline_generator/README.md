@@ -179,6 +179,7 @@ The generator relies on several environment variables, typically provided by Bui
     * Pushes the image to `rocm/vllm-dev`, never `rocm/vllm-ci`.
     * Turns off the selector recorders (`VLLM_CI_KERNREC`, `VLLM_CI_KERNREC_AMD`, `VLLM_CI_FNREC`).
     * Generation fails with `TORCH_NIGHTLY` or `VLLM_CI_PLATFORM=cuda`, on a vLLM checkout without `.buildkite/scripts/rocm/build.sh`, or if a kept step depends on a dropped one.
+* `ROCM_TOT`: Set to "1" to test vLLM on the newest ROCm nightly wheels (TheRock), picked by vLLM's `.buildkite/scripts/rocm/select_rocm_nightly.py`. Same rules as `AITER_NIGHTLY`, but keeps the GPU jobs on every AMD arch (MI250 included), and fails generation on a vLLM checkout without that script.
 * `RUN_ALL`: Set to "1" to force run all steps.
 * `VLLM_CI_IMAGES_STEP`: The key of the step that runs `pipeline-generator --images_only` beside bootstrap. Set on bootstrap, so it leaves the early images to that step (see "Image builds start before the test selector").
 * `VLLM_CI_EARLY_IMAGE_UPLOAD`: Set to "0" to upload the whole pipeline at once, early images included.
@@ -194,7 +195,7 @@ The generator relies on several environment variables, typically provided by Bui
     `amd-multi-modal-processor` are accepted and select only the mirror plus
     its AMD dependencies. Unknown keys fail generation. With
     `AITER_NIGHTLY=1`, so does a key for a step the AITER nightly does not
-    run, such as a CUDA or MI250 job.
+    run, such as a CUDA or MI250 job; with `ROCM_TOT=1`, a CUDA job.
 
 Kubernetes-backed test jobs read `BUILDKITE_ANALYTICS_TOKEN` from the
 `buildkite-analytics-token-secret` Secret's `token` key when it is available.

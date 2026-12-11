@@ -350,7 +350,11 @@ def test_mi300_dpx_expected_gpu_count_follows_pool_without_num_gpus(pool, expect
 
 @pytest.mark.parametrize(
     "env",
-    [{"BUILDKITE_SOURCE": "trigger_job"}, {"BUILDKITE_TRIGGERED_FROM_BUILD_ID": "1"}],
+    [
+        {"BUILDKITE_SOURCE": "trigger_job"},
+        {"BUILDKITE_TRIGGERED_FROM_BUILD_ID": "1"},
+        {"ROCM_TOT": "1"},
+    ],
 )
 def test_bootstrap_trust_rule_excludes_triggered_builds(env):
     # A PR job can upload a trigger step that builds main with any commit.

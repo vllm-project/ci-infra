@@ -160,6 +160,8 @@ def skip_reason(
         return "nightly build (runs every step)"
     if global_config.get("aiter_nightly") == "1":
         return "AITER nightly build (runs every AMD step)"
+    if global_config.get("rocm_tot") == "1":
+        return "ROCm tip-of-tree build (runs every AMD step)"
     if global_config.get("run_all"):
         return "run-all build (label or run_all_patterns)"
     if global_config.get("only_step_keys") is not None:

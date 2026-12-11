@@ -11,10 +11,12 @@ import yaml
 from amd import (
     AMD_ALWAYS_RUN_STEP_KEYS,
     AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES,
+    AMD_NIGHTLY_SCRIPTS,
     AMD_ROCM_STACK_FILES,
+    amd_nightly,
+    is_amd_device,
     is_amd_gpu_device,
     normalize_amd_depends_on,
-    rocm_build_layout,
     runs_in_aiter_nightly,
     runs_on,
 )
@@ -150,18 +152,17 @@ class PipelineGenerator:
             return
 
         platform = global_config["platform"]
-        aiter_nightly = global_config["aiter_nightly"] == "1"
-        if aiter_nightly and platform == Platform.CUDA:
+        nightly_flag = amd_nightly(global_config)
+        if nightly_flag and platform == Platform.CUDA:
             # TORCH_NIGHTLY also sets the platform to cuda (global_config.py).
             _fail_generation(
-                "AITER_NIGHTLY runs only AMD jobs, so it cannot be combined with "
+                f"{nightly_flag} runs only AMD jobs, so it cannot be combined with "
                 f"{PLATFORM_ENV_VAR}=cuda or TORCH_NIGHTLY."
             )
-        if aiter_nightly and not rocm_build_layout():
-            # Without it the build would pass while testing the stock AITER.
+        script = AMD_NIGHTLY_SCRIPTS.get(nightly_flag or "")
+        if script and not os.path.exists(script):
             _fail_generation(
-                "AITER nightly needs vLLM's .buildkite/scripts/rocm/build.sh, "
-                "which installs the AITER nightly wheel; this checkout has none."
+                f"{nightly_flag} needs vLLM's {script}; this checkout has none."
             )
         if platform:
             reason = (
@@ -174,7 +175,7 @@ class PipelineGenerator:
         steps = []
         for job_dir in global_config["job_dirs"]:
             steps.extend(read_steps_from_job_dir(job_dir))
-        if aiter_nightly:
+        if nightly_flag:
             nightly_keys = aiter_nightly_step_keys(steps)
             # A rerun (VLLM_CI_ONLY_STEP_KEYS) runs only the jobs it names.
             run_keys = global_config["only_step_keys"] or nightly_keys
@@ -320,12 +321,12 @@ class PipelineGenerator:
 
 def _skips_ci_as_docs_only(global_config: dict) -> bool:
     """Whether the build runs nothing: a doc-only change, unless RUN_ALL, a
-    list of steps or the AITER nightly asks for them."""
+    list of steps or an AMD nightly asks for them."""
     return (
         global_config["docs_only_disable"] == "0"
         and not global_config["run_all"]
         and global_config["only_step_keys"] is None
-        and global_config["aiter_nightly"] != "1"
+        and not amd_nightly(global_config)
         and is_docs_only_change(global_config["list_file_diff"])
     )
 
@@ -444,7 +445,7 @@ def upload_image_steps_early(steps: List[Step], output_dir: str) -> FrozenSet[st
         or not os.getenv("BUILDKITE_JOB_ID")
         or global_config["only_step_keys"] is not None
         # Its run keys leave out the CUDA image; the images step never learns them.
-        or global_config["aiter_nightly"] == "1"
+        or amd_nightly(global_config)
     ):
         return frozenset()
     early = [copy.deepcopy(step) for step in steps if _is_image_step(step)]
@@ -775,19 +776,21 @@ def select_steps_and_dependencies(
 
 
 def aiter_nightly_step_keys(steps: List[Step]) -> FrozenSet[str]:
-    """The steps the AITER nightly runs: the AMD build steps and the AMD GPU
-    jobs on gfx942/gfx950."""
+    """The steps an AMD nightly runs: the AMD build steps and the AMD GPU jobs,
+    in the AITER nightly only on gfx942/gfx950."""
+    tot = get_global_config()["rocm_tot"] == "1"
+    runs_in = is_amd_device if tot else runs_in_aiter_nightly
     nightly_keys = set()
     for step in steps:
         key = step.key or _generate_step_key(step.label)
-        if runs_in_aiter_nightly(step.device):
+        if runs_in(step.device):
             nightly_keys.add(key)
         # An AMD GPU job is not mirrored; mirrors come from other steps.
         amd_mirror = (step.mirror or {}).get("amd")
         if (
             amd_mirror
             and not is_amd_gpu_device(step.device)
-            and runs_in_aiter_nightly(amd_mirror.get("device"))
+            and runs_in(amd_mirror.get("device"))
         ):
             nightly_keys.add(f"amd-{key}")
     return frozenset(nightly_keys)
@@ -802,8 +805,8 @@ def check_runs_in_aiter_nightly(
     non_nightly_keys = needed_keys - nightly_keys
     if non_nightly_keys:
         raise ValueError(
-            "AITER nightly runs only the AMD build steps and AMD GPU jobs on "
-            "gfx942/gfx950, but needs: " + ", ".join(sorted(non_nightly_keys))
+            "The AMD nightly runs only the AMD build steps and its AMD GPU jobs, "
+            "but needs: " + ", ".join(sorted(non_nightly_keys))
         )
 
 

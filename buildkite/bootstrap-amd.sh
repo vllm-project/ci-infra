@@ -19,6 +19,10 @@ if [[ -z "${AITER_NIGHTLY:-}" ]]; then
     AITER_NIGHTLY=0
 fi
 
+if [[ -z "${ROCM_TOT:-}" ]]; then
+    ROCM_TOT=0
+fi
+
 if [[ -z "${VLLM_CI_BRANCH:-}" ]]; then
     VLLM_CI_BRANCH="main"
 fi
@@ -31,8 +35,8 @@ if [[ -z "${DOCS_ONLY_DISABLE:-}" ]]; then
     DOCS_ONLY_DISABLE=0
 fi
 
-# The AITER nightly tests main as-is; a docs-only head commit must not skip it.
-if [[ "${AITER_NIGHTLY}" == "1" ]]; then
+# The AITER and ROCm nightlies test main as-is; a docs-only head commit must not skip them.
+if [[ "${AITER_NIGHTLY}" == "1" || "${ROCM_TOT}" == "1" ]]; then
     DOCS_ONLY_DISABLE=1
 fi
 
@@ -172,23 +176,29 @@ upload_pipeline() {
     echo "Nightly: $NIGHTLY"
     echo "Torch Nightly: $TORCH_NIGHTLY"
     echo "AITER Nightly: $AITER_NIGHTLY"
+    echo "ROCm ToT: $ROCM_TOT"
     echo "AMD Mirror HW: $AMD_MIRROR_HW"
 
     cd .buildkite
     AMD_BUILD_STEPS="[]"
     if [[ -f scripts/rocm/build.sh ]]; then
         # vLLM defines its ROCm build steps in hardware_tests/amd.yaml. The one trust rule: only non-PR builds
-        # of vllm-project/vllm main, AITER nightly and builds triggered from another build excluded, write
-        # rocm/vllm-ci. Exported for $ROCM_CI_REPO in amd.yaml.
+        # of vllm-project/vllm main, AITER and ROCm nightlies and builds triggered from another build
+        # excluded, write rocm/vllm-ci. Exported for $ROCM_CI_REPO in amd.yaml.
         ROCM_CI_REPO=rocm/vllm-dev
         if [[ ${BUILDKITE_PULL_REQUEST:-} == false && ${BUILDKITE_BRANCH:-} == main \
-              && ${BUILDKITE_REPO:-} =~ [/:]vllm-project/vllm(\.git)?$ && $AITER_NIGHTLY != 1 \
+              && ${BUILDKITE_REPO:-} =~ [/:]vllm-project/vllm(\.git)?$ && $AITER_NIGHTLY != 1 && $ROCM_TOT != 1 \
               && ${BUILDKITE_SOURCE:-} != trigger_job && -z ${BUILDKITE_TRIGGERED_FROM_BUILD_ID:-} ]]; then
             ROCM_CI_REPO=rocm/vllm-ci
         fi
         export ROCM_CI_REPO
         echo '{{ steps | tojson }}' > amd-build-steps.j2
         AMD_BUILD_STEPS=$(minijinja-cli amd-build-steps.j2 hardware_tests/amd.yaml)
+    fi
+    # Without vLLM's resolver build.sh builds the pinned ROCm, and the build would pass untested.
+    if [[ $ROCM_TOT == 1 && ! -f scripts/rocm/select_rocm_nightly.py ]]; then
+        buildkite-agent annotate --style error "ROCM_TOT needs vLLM's .buildkite/scripts/rocm/select_rocm_nightly.py" || true
+        exit 1
     fi
     if [[ $ROCM_PROMOTE == run ]] && ! [[ ${ROCM_CI_REPO:-} == rocm/vllm-ci \
           && $ROCM_PROMOTE_PR =~ ^[0-9]+$ && ${ROCM_PROMOTE_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
@@ -204,6 +214,7 @@ upload_pipeline() {
             -D run_all="$RUN_ALL" \
             -D nightly="$NIGHTLY" \
             -D aiter_nightly="$AITER_NIGHTLY" \
+            -D rocm_tot="$ROCM_TOT" \
             -D mirror_hw="$AMD_MIRROR_HW" \
             -D amd_build_steps:="$AMD_BUILD_STEPS" \
             -D ci_repo="${ROCM_CI_REPO:-}" \
