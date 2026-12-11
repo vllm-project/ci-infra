@@ -53,6 +53,13 @@ from typing import Dict, List, Optional, Tuple
 from constants import AgentQueue
 
 TIMINGS_URL = "https://ci.vllm.ai/api/timings/latest"
+# When a step moves to the dedicated HAMi queue, main has no passing builds on
+# the new queue yet. Fall back to the unshared queue on HTTP 404 so day-1 runs
+# keep their shard plan; once main passes on the HAMi queue, the primary read
+# returns 200 and plans from shared-run timings automatically.
+TIMINGS_FALLBACK_QUEUE: Dict[AgentQueue, AgentQueue] = {
+    AgentQueue.B200_K8S_HAMI: AgentQueue.B200_K8S,
+}
 # A first read can take over 15 s when the endpoint's cache is cold; the retry
 # waits longer.
 TIMINGS_TIMEOUTS_SECONDS = (15, 30)
@@ -386,6 +393,12 @@ def fetch_timings(step_key: str, queue: AgentQueue) -> Optional[Dict]:
             answered = False
     if answered:
         _timings_failures = 0  # the endpoint is up
+        if (
+            isinstance(last_error, urllib.error.HTTPError)
+            and last_error.code == 404
+            and queue in TIMINGS_FALLBACK_QUEUE
+        ):
+            return fetch_timings(step_key, TIMINGS_FALLBACK_QUEUE[queue])
     else:
         _timings_failures += 1
     _timings_error = str(last_error)
