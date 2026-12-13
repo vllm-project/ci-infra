@@ -173,6 +173,7 @@ upload_pipeline() {
     echo "Torch Nightly: $TORCH_NIGHTLY"
     echo "AITER Nightly: $AITER_NIGHTLY"
     echo "AMD Mirror HW: $AMD_MIRROR_HW"
+    echo "Only step keys: ${VLLM_CI_ONLY_STEP_KEYS:-}"
 
     cd .buildkite
     AMD_BUILD_STEPS="[]"
@@ -211,6 +212,7 @@ upload_pipeline() {
             -D rocm_base_refresh_force="${ROCM_BASE_REFRESH_FORCE:-0}" \
             -D rocm_promote="$ROCM_PROMOTE" \
             -D promote_pr="${ROCM_PROMOTE_PR:-}" \
+            -D only_step_keys:="${VLLM_CI_ONLY_STEP_KEYS:-null}" \
             | sed '/^[[:space:]]*$/d' \
             > pipeline.yaml
     )
