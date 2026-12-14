@@ -25,7 +25,8 @@ counted='n=$(cat "$T/$N.log" 2>/dev/null | wc -l); echo "$*" >>"$T/$N.log"; (( n
 stub aws "[[ \$3 == ecr ]] && N=awscache FAIL=\${FAIL_AWS_CACHE:-0} || N=aws FAIL=\${FAIL_AWS:-0}; T=$tmp; $counted"   # empty stdout: only pipefail sees it fail
 stub nvidia-smi "N=smi FAIL=\${FAIL_SMI:-0} T=$tmp; $counted; echo '  MIG 1g.18gb Device 0: (UUID: MIG-abc)'"
 # A login records its registry in the Docker config, as docker login does.
-stub docker "[[ \$1 == login ]] && { cat >/dev/null; mkdir -p \$DOCKER_CONFIG; echo \"\\\"\${!#}\\\": {}\" >>\$DOCKER_CONFIG/config.json; exit 0; }; N=pull FAIL=\${FAIL_PULL:-0} T=$tmp; $counted"
+# `docker image inspect` finds the image unless IMAGE_GONE=1 (a prune deleted it).
+stub docker "[[ \$1 == login ]] && { cat >/dev/null; mkdir -p \$DOCKER_CONFIG; echo \"\\\"\${!#}\\\": {}\" >>\$DOCKER_CONFIG/config.json; exit 0; }; [[ \$1 == image && \$2 == inspect ]] && { echo \"\$*\" >>$tmp/inspect.log; [[ -z \${IMAGE_GONE:-} ]]; exit; }; N=pull FAIL=\${FAIL_PULL:-0} T=$tmp; $counted"
 stub sleep "echo \$1 >>$tmp/sleep.log"
 # WAITER=1 loses the non-blocking lock; WAITER_DONE=<file> is created when the blocking wait ends.
 # LOGIN_WAITER=1 loses the non-blocking try for the ECR login lock, then gets it;
@@ -43,7 +44,8 @@ run() {
     rm -f "$tmp"/*.log
     # KEEP_MARKER=1 keeps a previous job's ECR login, as on a busy host.
     [[ -n ${KEEP_MARKER:-} ]] || rm -rf "$marker" "$tmp/docker"
-    rm -f "/tmp/docker-pull-locks/test_image_$$"*
+    # KEEP_DONE=1 keeps a done marker the test wrote before the job started.
+    [[ -n ${KEEP_DONE:-} ]] || rm -f "/tmp/docker-pull-locks/test_image_$$"*
     env "$@" PATH="$tmp/bin:$PATH" DOCKER_CONFIG="$tmp/docker" BUILDKITE_AGENT_NAME=host-1 BUILDKITE_JOB_ID=job-1 \
         BUILDKITE_PLUGIN_DOCKER_IMAGE="test/image:$$" \
         bash "$tmp/environment" >/dev/null 2>"$tmp/stderr" || status=$?
@@ -80,6 +82,21 @@ run waiter-fails-fast 205 '' ''  WAITER=1
 [[ $(calls pull) -eq 0 ]] || { echo "FAIL waiter-fails-fast: pull called $(calls pull) times"; exit 1; }
 run waiter-sees-done 0 '' '' WAITER=1 WAITER_DONE="/tmp/docker-pull-locks/test_image_$$.lock.done"
 [[ $(calls pull) -eq 0 ]] || { echo "FAIL waiter-sees-done: pulled"; exit 1; }
+
+# A done marker counts only while its image is on the host: a host-level
+# `docker system prune -af` deletes the image and leaves the marker.
+done_file="/tmp/docker-pull-locks/test_image_$$.lock.done"
+mkdir -p /tmp/docker-pull-locks
+touch "$done_file"
+KEEP_DONE=1 run marker-with-image-skips-pull 0 '' ''
+[[ $(calls pull) -eq 0 && $(calls inspect) -eq 1 ]] || { echo "FAIL marker-with-image-skips-pull: $(calls pull) pulls, $(calls inspect) inspects"; exit 1; }
+touch "$done_file"
+KEEP_DONE=1 run stale-marker-pulls-again 0 '' '' IMAGE_GONE=1
+[[ $(calls pull) -eq 1 && -f $done_file ]] || { echo "FAIL stale-marker-pulls-again: $(calls pull) pulls, marker $( [[ -f $done_file ]] && echo kept || echo gone)"; exit 1; }
+# The stale marker is dropped, so a failed pull leaves none for the next job to trust.
+touch "$done_file"
+KEEP_DONE=1 run stale-marker-pull-fails 205 - - IMAGE_GONE=1 FAIL_PULL=99
+[[ ! -f $done_file ]] || { echo "FAIL stale-marker-pull-fails: stale marker kept"; exit 1; }
 
 # One ECR login per host every 10 h: a later job reuses it, an old one is redone.
 run first-job-logs-in 0 '' ''

@@ -24,20 +24,25 @@ stub nvidia-smi 'for n in {1..20}; do echo "  MIG 1g.18gb Device $n: (UUID: MIG-
 stub nvidia-ctk 'for n in {1..20}; do echo "nvidia.com/gpu=MIG-$n"; done'
 # A pull lasts PULL_SECONDS and exits PULL_STATUS. mkdir fails if a pull is
 # already running, which records an overlap. DELETE_LOCKS deletes the lock
-# directory during the pull, as the daily image cleanup can.
+# directory during the pull, as the daily image cleanup can. `docker image
+# inspect` finds the image once a pull has succeeded ($tmp/have-image).
 stub docker "[[ \$1 == login ]] && { cat >/dev/null; mkdir -p \$DOCKER_CONFIG; echo \"\\\"\${!#}\\\": {}\" >>\$DOCKER_CONFIG/config.json; exit 0; }
+[[ \$1 == image && \$2 == inspect ]] && { [[ -f $tmp/have-image ]]; exit; }
 echo pull >>$tmp/pulls
 mkdir $tmp/pulling 2>/dev/null || echo overlap >>$tmp/overlaps
 [[ -z \${DELETE_LOCKS:-} ]] || rm -rf $tmp/locks
 $real_sleep \${PULL_SECONDS:-0.2}
 rmdir $tmp/pulling 2>/dev/null
+[[ \${PULL_STATUS:-0} -ne 0 ]] || touch $tmp/have-image
 exit \${PULL_STATUS:-0}"
 
 # run_jobs <how many> [VAR=val...]: leaves one exit status per job in $tmp/status.*
 run_jobs() {
     local jobs=$1 n
     shift
-    rm -rf "$tmp"/status.* "$tmp"/pulls "$tmp"/overlaps "$tmp"/pulling "$tmp"/locks "$tmp"/aws "$tmp"/docker "$tmp"/ecr-login.*
+    rm -rf "$tmp"/status.* "$tmp"/pulls "$tmp"/overlaps "$tmp"/pulling "$tmp"/locks "$tmp"/aws "$tmp"/docker "$tmp"/ecr-login.* "$tmp"/have-image
+    # STALE_MARKER=1: a prune deleted the image and left its done marker.
+    [[ -z ${STALE_MARKER:-} ]] || { mkdir -p "$tmp/locks"; touch "$tmp/locks/test_image_1.lock.done"; }
     for (( n = 1; n <= jobs; n++ )); do
         (
             env "$@" PATH="$tmp/bin:$PATH" DOCKER_CONFIG="$tmp/docker" BUILDKITE_AGENT_NAME="host-$n" \
@@ -57,6 +62,15 @@ run_jobs 20
 check pull-works-status "$(statuses)" '0 '
 check pull-works-pulls "$(count pulls)" 1
 printf 'PASS %s\n' pull-works
+
+# A prune deleted the image and left the done marker: one job pulls it again
+# under the lock and the others wait, rather than all skipping the lock and
+# pulling at once in the docker plugin.
+STALE_MARKER=1 run_jobs 20
+check stale-marker-status "$(statuses)" '0 '
+check stale-marker-pulls "$(count pulls)" 1
+check stale-marker-overlaps "$(count overlaps)" 0
+printf 'PASS %s\n' stale-marker
 
 # The pull fails: never two pulls at once, and the waiters fail rather than
 # each repeat five attempts, which would be 100 pulls.

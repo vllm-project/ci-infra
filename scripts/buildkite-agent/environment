@@ -183,7 +183,13 @@ if [[ -n "$IMAGE" ]] && (( SLICES_PER_GPU > 0 )); then
   mkdir -p "$LOCK_DIR"
   LOCK_FILE="${LOCK_DIR}/$(echo "$IMAGE" | tr '/:' '__').lock"
   DONE_FILE="${LOCK_FILE}.done"
-  if [[ -f "$DONE_FILE" ]]; then
+  # A host-level `docker system prune -af` deletes the image but not the marker,
+  # so the marker counts only while the image is still here. Trusting a stale one
+  # would send every agent past the lock to pull at once in the docker plugin.
+  # Expected stderr is "No such image"; any other failure takes the locked path,
+  # whose pull reports it.
+  image_present() { docker image inspect "$IMAGE" >/dev/null 2>&1; }
+  if [[ -f "$DONE_FILE" ]] && image_present; then
     echo "Image $IMAGE already pulled (done marker exists), skipping pull."
   else
     pull_image() { docker pull "$IMAGE" || { rm -f "$ECR_LOGIN_MARKER"; return 1; }; }
@@ -198,6 +204,11 @@ if [[ -n "$IMAGE" ]] && (( SLICES_PER_GPU > 0 )); then
         echo "ERROR: another agent's docker pull $IMAGE failed (provider/infrastructure failure — exiting 205 to trigger the infra retry)" >&2
         exit 205
       fi
+    fi
+    # Dropped only under the lock, so a fresh marker a puller just wrote stays.
+    if [[ -f "$DONE_FILE" ]] && ! image_present; then
+      echo "Image $IMAGE has a done marker but is not on this host; pulling it again."
+      rm -f "$DONE_FILE"
     fi
     # Retries hold the lock so the other agents wait instead of stampeding.
     if [[ -f "$DONE_FILE" ]]; then
