@@ -90,14 +90,15 @@ run waiter-sees-done 0 '' '' WAITER=1 WAITER_DONE="/tmp/docker-pull-locks/test_i
 # `docker system prune -af` deletes the image and leaves the marker.
 done_file="/tmp/docker-pull-locks/test_image_$$.lock.done"
 mkdir -p /tmp/docker-pull-locks
-touch "$done_file"
+rm -f "$done_file"
+# The whole life of one marker: a cold pull writes it, the next job hits it, a
+# prune makes it stale, one job pulls again, and the next job hits it again.
+KEEP_DONE=1 run cold-pull-writes-marker 0 '' ''
+[[ $(calls pull) -eq 1 && $(calls inspect) -eq 0 && -f $done_file ]] || { echo "FAIL cold-pull-writes-marker: $(calls pull) pulls, $(calls inspect) inspects"; exit 1; }
 KEEP_DONE=1 run marker-with-image-skips-pull 0 '' ''
 [[ $(calls pull) -eq 0 && $(calls inspect) -eq 1 ]] || { echo "FAIL marker-with-image-skips-pull: $(calls pull) pulls, $(calls inspect) inspects"; exit 1; }
-touch "$done_file"
 KEEP_DONE=1 run stale-marker-pulls-again 0 '' '' IMAGE_GONE=1
 [[ $(calls pull) -eq 1 && $(calls inspect) -eq 2 && -f $done_file ]] || { echo "FAIL stale-marker-pulls-again: $(calls pull) pulls, $(calls inspect) inspects, marker $( [[ -f $done_file ]] && echo kept || echo gone)"; exit 1; }
-# The whole life of a marker: written by a pull, hit, made stale by a prune,
-# replaced by one pull, hit again.
 KEEP_DONE=1 run repulled-marker-is-a-hit 0 '' ''
 [[ $(calls pull) -eq 0 && $(calls inspect) -eq 1 ]] || { echo "FAIL repulled-marker-is-a-hit: $(calls pull) pulls"; exit 1; }
 # Missing at the first look, pulled by another job before this one got the lock:
@@ -117,6 +118,10 @@ grep -q 'WARNING: docker image inspect .* failed, trusting its done marker' "$tm
 KEEP_DONE=1 run stale-then-inspect-error 0 '' '' MISSING_INSPECTS=1 INSPECT_ERROR=1 INSPECT_ERROR_FROM=1
 [[ $(calls pull) -eq 0 && $(calls inspect) -eq 2 && -f $done_file ]] || { echo "FAIL stale-then-inspect-error: $(calls pull) pulls, $(calls inspect) inspects"; exit 1; }
 grep -q 'WARNING: docker image inspect' "$tmp/stderr" || { echo "FAIL stale-then-inspect-error: no warning"; exit 1; }
+# A job that found a stale marker and then waited trusts the marker the job
+# ahead of it wrote, instead of inspecting again under the lock.
+KEEP_DONE=1 run stale-waiter-trusts-winner 0 '' '' IMAGE_GONE=1 WAITER=1 WAITER_DONE="$done_file"
+[[ $(calls pull) -eq 0 && $(calls inspect) -eq 1 ]] || { echo "FAIL stale-waiter-trusts-winner: $(calls pull) pulls, $(calls inspect) inspects"; exit 1; }
 # The stale marker is dropped, so a failed pull leaves none for the next job to trust.
 touch "$done_file"
 KEEP_DONE=1 run stale-marker-pull-fails 205 - - IMAGE_GONE=1 FAIL_PULL=99

@@ -206,9 +206,11 @@ if [[ -n "$IMAGE" ]] && (( SLICES_PER_GPU > 0 )); then
     # Created just before opening: the daily image cleanup can delete it any time.
     mkdir -p "$LOCK_DIR"
     exec 9>"$LOCK_FILE"
+    waited=""
     if ! flock -n 9; then
       echo "Waiting for another agent to finish pulling $IMAGE..."
       flock 9
+      waited=1
       # The winner's pull succeeded only if it left the done marker. If it used
       # every retry, fail now rather than repeat them all behind the lock, one
       # agent after another; the job-level retry runs this job again.
@@ -217,8 +219,9 @@ if [[ -n "$IMAGE" ]] && (( SLICES_PER_GPU > 0 )); then
         exit 205
       fi
     fi
-    # Checked again under the lock, so a marker a puller wrote since stays.
-    if [[ -n "$marker_stale" && -f "$DONE_FILE" ]] && image_missing; then
+    # Checked again under the lock, so a marker a puller wrote since stays. A
+    # job that waited trusts the marker the job ahead of it just judged or wrote.
+    if [[ -z "$waited" && -f "$DONE_FILE" ]] && image_missing; then
       echo "Image $IMAGE has a done marker but is not on this host; pulling it again."
       rm -f "$DONE_FILE"
     fi
