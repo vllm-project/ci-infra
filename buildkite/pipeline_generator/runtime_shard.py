@@ -91,6 +91,8 @@ FINE_MIN_GAIN_SECONDS = 30.0
 # Dropping a shard from an already under-budget step requires at least this
 # much headroom below the shard budget so variance does not push it over 20 min.
 SHARD_REDUCE_HEADROOM_SECONDS = 60.0
+# Bound the total delay from saving workers, even across successive splits.
+MAX_REDUCTION_DELAY_SECONDS = 90.0
 # Virtual cost per additional shard a split file spans, used to guard against
 # repeating module setup for small gains.
 SPLIT_EXTRA_SHARD_PENALTY_SECONDS = 55.0
@@ -633,6 +635,9 @@ def plan(
 
     """
     setup_seconds = (timings or {}).get("setupMs", 0) / 1000
+    # A new reduction must leave room for the entire observed setup, even
+    # when the existing placement policy caps its charge for slow setup.
+    reduction_limit = max_shard_seconds - setup_seconds - SHARD_REDUCE_HEADROOM_SECONDS
     # From here on, the budget is the shard's test time.
     max_shard_seconds -= min(setup_seconds, MAX_SETUP_SECONDS)
     file_seconds = {}  # (preview, file) -> seconds on main
@@ -907,6 +912,21 @@ def plan(
                 candidate = pack(
                     max_shard_seconds, fine_files=tuple(group), by_case=by_case
                 )
+                # Never accumulate the delay allowance across several cuts.
+                reduction_limit = min(
+                    reduction_limit, best.slowest + MAX_REDUCTION_DELAY_SECONDS
+                )
+                if (
+                    best.slowest <= max_shard_seconds
+                    and candidate.count < best.count
+                    and candidate.slowest > reduction_limit
+                ):
+                    # The finer split may still finish earlier on the same workers.
+                    sizes = [unit[3] for unit in candidate.units]
+                    placement, loads = _least_loaded(sizes, best.count)
+                    if not all(loads):  # No work for one of the retained jobs.
+                        continue
+                    candidate = candidate._replace(shard_of=placement, loads=loads)
                 if _prefer_finer(candidate, best, max_shard_seconds) and fits(
                     candidate
                 ):

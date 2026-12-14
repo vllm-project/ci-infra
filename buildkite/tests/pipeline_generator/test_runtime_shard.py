@@ -3672,41 +3672,33 @@ def test_plan_does_not_split_single_shard_step_even_with_test_timings():
 # Fine-grained packing and compact plugin format.
 
 
-def test_plan_packs_cracked_file_globally_with_other_files_to_save_a_shard():
-    """A 26-min file + 8-min file fits in 2 shards (17 min each) when packed
-    globally, instead of 3 shards from isolated pre-cutting [13, 13, 8]."""
-    cases = {f"test_a[{i}]": 260 for i in range(6)}  # 1560 s = 26 min
-    timings = _timed(
-        _with_tests(
-            _timings(TESTS[0], {"big.py": 1560, "small.py": 480}), "big.py", cases
-        )
+def test_plan_keeps_a_worker_when_a_reduction_would_cost_four_minutes():
+    cases = {f"test_a[{i}]": 260 for i in range(6)}
+    timings = _with_tests(
+        _timings(TESTS[0], {"big.py": 1560, "small.py": 480}), "big.py", cases
     )
-    commands = _commands(TESTS[0], ["big.py", "small.py"])
-    assert rs.plan(commands, timings)["shards"] == 3  # 60s setup leaves only 40s spare.
+    # Two jobs of 1040s and 1000s would fit with 40s setup, but three
+    # finish testing in 780s. Keep the quicker plan.
     timings["setupMs"] = 40_000
-    result = rs.plan(commands, timings)
-    assert result["shards"] == 2
-    assert not result["overBudget"]
-    assert sorted(result["estimates"]) == [1000.0, 1040.0]
-    assert result["oversizedFiles"] == ["tests/big.py"]
-    assert "tests/small.py" in result["commands"][0]["files"]
+    result = rs.plan(_commands(TESTS[0], ["big.py", "small.py"]), timings)
+    assert result["shards"] == 3
+    assert max(result["estimates"]) <= 780
 
 
-def test_plan_cracks_medium_file_to_reduce_shard_count():
-    """Three 11-min files need 3 shards whole, but cracking one into two
-    functions fits cleanly in 2 shards (16.5 min each)."""
+def test_plan_rebalances_on_existing_workers_when_two_would_be_too_slow():
+    files = {"a.py": 900, "b.py": 600, "c.py": 500}
     timings = _timed(
         _with_tests(
-            _timings(TESTS[0], {"a.py": 660, "b.py": 660, "c.py": 660}),
+            _timings(TESTS[0], files),
             "a.py",
-            {"test_1": 330, "test_2": 330},
+            {"test_x": 400, "test_y": 300, "test_z": 200},
         )
     )
-    result = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), timings)
-    assert result["shards"] == 2
-    assert result["estimates"] == [990.0, 990.0]
+    # Two jobs of 1000s would delay results by 100s. Redistributing
+    # those same functions on three workers saves 200s instead.
+    result = rs.plan(_commands(TESTS[0], list(files)), timings)
+    assert sorted(result["estimates"]) == [600, 700, 700]
     assert result["oversizedFiles"] == ["tests/a.py"]
-    assert set(result["commands"][0]["files"]) == {"tests/b.py", "tests/c.py"}
 
 
 def test_plan_cracks_sub_budget_straggler_file_by_function_only():
@@ -3916,42 +3908,30 @@ def test_plan_respects_exact_balance_gain_plus_split_penalty_boundary():
 
 
 def test_plan_respects_exact_shard_reduce_headroom_boundary():
-    """With setup 60s (budget 1080s, headroom 60s -> target 1020s): reducing
-    3 -> 2 shards at 1020s is accepted, while 1021s stays at 3 shards."""
-    # [680, 680, 680] -> 2 shards [1020, 1020] (exact boundary -> accepted).
-    t_ok = _timed(
-        _with_tests(
-            _timings(TESTS[0], {"a.py": 680, "b.py": 680, "c.py": 680}),
-            "a.py",
-            {"test_1": 340, "test_2": 340},
+    # Both cuts cost less than 90s. Only the first keeps 60s in reserve.
+    for load, expected in [(1020, 2), (1021, 3)]:
+        files = {"a.py": 940, "b.py": 2 * load - 1440, "c.py": 500}
+        timings = _timed(
+            _with_tests(
+                _timings(TESTS[0], files),
+                "a.py",
+                {"test_1": load - 500, "test_2": 1440 - load},
+            )
         )
-    )
-    res_ok = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), t_ok)
-    assert res_ok["shards"] == 2 and res_ok["estimates"] == [1020.0, 1020.0]
-
-    # [680, 681, 681] -> 2 shards [1021, 1021] (1s over headroom -> stays 3).
-    t_no = _timed(
-        _with_tests(
-            _timings(TESTS[0], {"a.py": 680, "b.py": 681, "c.py": 681}),
-            "a.py",
-            {"test_1": 340, "test_2": 340},
-        )
-    )
-    res_no = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), t_no)
-    assert res_no["shards"] == 3 and res_no["commands"][0]["split"] == {}
+        result = rs.plan(_commands(TESTS[0], list(files)), timings)
+        assert result["shards"] == expected
 
 
 def test_plan_cracks_non_slowest_file_when_slowest_trial_shard_is_indivisible():
     """When trying to fit into fewer shards and the trial slowest shard holds
     only indivisible files, fall back to cracking a splittable file elsewhere."""
-    # Trial 2-shard pack of [720, 660, 600] puts 660+600=1260 on shard 1 (both
-    # indivisible!) and 720 (splittable into 4x180) on shard 0. Cracking 720
-    # packs into 2 shards [1020, 960] <= headroom 1020s!
+    # Two 550s files cannot share the same worker. Each fits
+    # alongside two 235s cases, with 80s added to the finish time.
     timings = _timed(
         _with_tests(
-            _timings(TESTS[0], {"a.py": 720, "b.py": 660, "c.py": 600}),
+            _timings(TESTS[0], {"a.py": 940, "b.py": 550, "c.py": 550}),
             "a.py",
-            {f"test_a[{i}]": 180 for i in range(4)},
+            {f"test_a[{i}]": 235 for i in range(4)},
         )
     )
     result = rs.plan(_commands(TESTS[0], ["a.py", "b.py", "c.py"]), timings)
@@ -3963,12 +3943,12 @@ def test_plan_cracks_non_slowest_file_when_slowest_trial_shard_is_indivisible():
 def test_plan_skips_oversized_plan_crack_and_continues_with_smaller_file(monkeypatch):
     """If cracking one file would exceed MAX_PACKED_PLAN_BYTES, block only that
     file and still crack a smaller file that fits under the cap."""
-    huge_cases = {f"test_huge[long_case_name_{i:04}]": 6.6 for i in range(100)}  # 660s
-    small_cases = {"test_1": 310, "test_2": 310}  # 620s
+    huge_cases = {f"test_huge[long_case_name_{i:04}]": 9.3 for i in range(100)}  # 930s
+    small_cases = {"test_1": 840, "test_2": 80}
     timings = _timed(
         _with_tests(
             _with_tests(
-                _timings(TESTS[0], {"other.py": 680, "huge.py": 660, "small.py": 620}),
+                _timings(TESTS[0], {"other.py": 170, "huge.py": 930, "small.py": 920}),
                 "huge.py",
                 huge_cases,
             ),
@@ -3981,7 +3961,7 @@ def test_plan_skips_oversized_plan_crack_and_continues_with_smaller_file(monkeyp
     monkeypatch.setattr(rs, "MAX_PACKED_PLAN_BYTES", 500)
     result = rs.plan(_commands(TESTS[0], ["other.py", "huge.py", "small.py"]), timings)
     assert result["shards"] == 2
-    assert result["estimates"] == [990.0, 970.0]
+    assert result["estimates"] == [1010.0, 1010.0]
     assert "tests/huge.py" in result["commands"][0]["files"]
     assert "tests/small.py" in result["commands"][0]["split"]
 
@@ -4121,14 +4101,14 @@ def test_collapsed_intermediate_function_split_still_cracks_function_cases():
         }
     ]
     timings = _with_tests(
-        _timings(cmd, {"a.py": 660, "b.py": 660, "c.py": 660}),
+        _timings(cmd, {"a.py": 930, "b.py": 550, "c.py": 550}),
         "a.py",
-        {"test_big[0]": 300, "test_big[1]": 300, "test_small": 60},
+        {"test_big[0]": 470, "test_big[1]": 400, "test_small": 60},
     )
     timings["setupMs"] = 60_000
     result = rs.plan(commands, timings)
     assert result["shards"] == 2
-    assert sorted(result["estimates"]) == [960.0, 1020.0]
+    assert sorted(result["estimates"]) == [1010.0, 1020.0]
     assert not result["overBudget"]
     assert "tests/a.py" in result["commands"][0]["split"]
     assert set(result["commands"][0]["split"]["tests/a.py"]["cases"]) == {
@@ -4742,3 +4722,44 @@ def test_plan_does_not_report_scaled_case_as_a_measured_long_test():
     assert result["overBudget"]
     assert result["longTest"] is None
     assert "on its own" not in rs.summary("step", result)
+
+
+@pytest.mark.parametrize("delay, expected", [(90, 2), (91, 3)])
+def test_plan_limits_the_delay_from_saving_a_worker(delay, expected):
+    # Two equal loads of 1020s would fit with 60s of setup. The existing
+    # three workers finish in 930s or 929s, before setup.
+    files = {"a.py": 1020 - delay, "b.py": 520 + delay, "c.py": 500}
+    timings = _timed(
+        _with_tests(
+            _timings(TESTS[0], files),
+            "a.py",
+            {"test_a": 500 - delay, "test_b": 520},
+        )
+    )
+    result = rs.plan(_commands(TESTS[0], list(files)), timings)
+    assert result["shards"] == expected
+
+
+@pytest.mark.parametrize("setup, workers", [(180, 2), (181, 3), (301, 3)])
+def test_plan_counts_all_setup_when_saving_a_worker(setup, workers):
+    # Two 900s jobs have the required reserve only up to 180s of setup.
+    files = {"a.py": 820, "b.py": 540, "c.py": 440}
+    timings = _with_tests(
+        _timings(TESTS[0], files), "a.py", {"test_a": 360, "test_b": 460}
+    )
+    timings["setupMs"] = setup * 1000
+    result = rs.plan(_commands(TESTS[0], list(files)), timings)
+    assert result["shards"] == workers
+
+
+def test_plan_at_budget_counts_full_setup_before_removing_a_worker():
+    files = {"a.py": 960, "b.py": 500, "c.py": 500, "d.py": 500}
+    timings = _with_tests(
+        _timings(TESTS[0], files), "a.py", {f"test_{i}": 320 for i in range(3)}
+    )
+    timings["setupMs"] = 315_000
+    # 820s of tests + 315s of setup fits by only 5s in the 19m budget.
+    # Retain four workers even though the capped allowance would let us use three.
+    result = rs.plan(_commands(TESTS[0], list(files)), timings)
+    assert result["shards"] == 4
+    assert max(result["estimates"]) <= 820
