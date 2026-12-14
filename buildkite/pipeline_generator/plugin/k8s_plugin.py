@@ -388,7 +388,7 @@ HAMI_GPUMEM_MIB = {
     "kernels-root-misc-test-b200": 73728,
     "kimi-k3-unit-tests-b200": 6144,
     "kernels-mhc-test-b200": 4096,
-    "kernels-b200": 90000,
+    "kernels-b200": 24576,
     "deepseek-v4-kernel-test-b200": 8192,
     "kernels-minimax-m3-attention-b200": 8192,
     "fusion-and-compile-unit-tests-2xb200": 8192,
