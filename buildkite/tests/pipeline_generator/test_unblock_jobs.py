@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -340,243 +341,146 @@ def _step_from_groups(groups, key):
     raise AssertionError(f"step {key!r} not found")
 
 
-def test_deferred_step_parity_nvidia(tmp_path, monkeypatch, fake_global_config):
-    """A deferred NVIDIA step sharded by unblock_jobs matches bootstrap sharding
-    byte-for-byte, fetches timings only when picked, and gets a coverage check."""
-    _make_test_tree(tmp_path)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("BUILDKITE_JOB_ID", raising=False)
-    monkeypatch.delenv("NOAUTO", raising=False)
-    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
-
-    fetches = []
-
-    def fake_fetch(step_key, queue):
-        fetches.append((step_key, queue.value if hasattr(queue, "value") else queue))
-        return _two_shard_timings()
-
-    monkeypatch.setattr(runtime_shard, "fetch_timings", fake_fetch)
-
-    step = Step(
-        label=":nvidia: (L4) Kernels",
-        key="kernels",
-        device="l4",
-        working_dir="/vllm-workspace/tests",
-        commands=["pytest -v -s test_a.py test_b.py"],
-        automatic_shard=True,
-        timeout_in_minutes=45,
-        source_file_dependencies=["vllm/"],
-    )
-
-    # 1. Bootstrap sharded (selected).
-    fake_global_config["list_file_diff"] = ["vllm/foo.py"]
-    bootstrap_groups = buildkite_step.convert_group_step_to_buildkite_step(
-        {"Kernels": [step]}
-    )
-    bootstrap_step = bootstrap_groups[0].steps[0].dict(exclude_none=True)
-    bootstrap_coverage = buildkite_step.shard_coverage_check_step(
-        bootstrap_groups
-    ).dict(exclude_none=True)
-    assert bootstrap_step["parallelism"] == 2
-    assert len(fetches) == 1
-
-    # 2. Deferred at bootstrap: must NOT fetch timings.
-    fetches.clear()
-    fake_global_config["list_file_diff"] = ["unrelated.py"]
-    groups = buildkite_step.convert_group_step_to_buildkite_step({"Kernels": [step]})
-    runnable, deferred = buildkite_step.split_deferred_steps(groups)
-    assert runnable == []
-    assert fetches == []
-    # Deferred spec is excluded from serialized step dict.
-    assert "deferred_shard" not in deferred[0].steps[0].dict(exclude_none=True)
-
-    write_deferred_steps(deferred, ".buildkite")
-    artifact_dir = tmp_path / ".buildkite" / unblock_jobs.DEFERRED_DIR
-    for name in (
-        unblock_jobs.SCRIPT_FILE,
-        "runtime_shard.py",
-        f"{runtime_shard.PLUGIN_MODULE}.py",
-        unblock_jobs.COVERAGE_SCRIPT_FILE,
-    ):
-        assert (artifact_dir / name).is_file()
-
-    # 3. Picked via "Run more jobs": fetches timings now and produces identical step.
-    agent = FakeAgent({"more-jobs-job-kernels": "kernels"})
-    monkeypatch.setattr(unblock_jobs.subprocess, "run", agent.run)
-    unblock_jobs.main(["unblock_jobs.py", "1", str(artifact_dir)])
-
-    assert fetches == [("kernels", "l4-k8s")]
-    (upload,) = agent.uploads
-    unblocked_step = _step_from_groups(upload["steps"], "kernels")
-    assert unblocked_step == bootstrap_step
-
-    cov = _step_from_groups(upload["steps"], "runtime-shard-coverage-check-more-jobs-1")
-    cov_group = [g for g in upload["steps"] if g.get("group") == "Coverage"][0]
-    assert cov_group["steps"] == [cov]
-    assert cov["label"] == ":mag: Check every test ran (more jobs #1)"
-    assert cov["agents"] == {"queue": "small_cpu_queue_premerge"}
-    assert cov["commands"] == bootstrap_coverage["commands"]
-    assert cov["timeout_in_minutes"] == 15
-    assert cov["retry"] == bootstrap_coverage["retry"]
-    assert cov["depends_on"] == ["kernels"]
-    assert cov["allow_dependency_failure"] is True
-    assert cov["soft_fail"] is False
-    assert (
-        cov["env"]["RUNTIME_SHARD_COVERAGE_STEPS"]
-        == bootstrap_coverage["env"]["RUNTIME_SHARD_COVERAGE_STEPS"]
-    )
-    assert (
-        cov["env"]["RUNTIME_SHARD_COVERAGE_SCRIPT"]
-        == bootstrap_coverage["env"]["RUNTIME_SHARD_COVERAGE_SCRIPT"]
-    )
-
-
-def test_deferred_step_parity_amd_mirror(tmp_path, monkeypatch, fake_global_config):
-    """A deferred native AMD mirror sharded by unblock_jobs matches bootstrap
-    sharding byte-for-byte."""
-    _make_test_tree(tmp_path)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("BUILDKITE_JOB_ID", raising=False)
-    monkeypatch.delenv("NOAUTO", raising=False)
-    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
-
-    fetches = []
-
-    def fake_fetch(step_key, queue):
-        fetches.append((step_key, queue.value if hasattr(queue, "value") else queue))
-        return _two_shard_timings()
-
-    monkeypatch.setattr(runtime_shard, "fetch_timings", fake_fetch)
-
-    step = Step(
-        label="Kernels",
-        key="kernels",
-        device="l4",
-        working_dir="/vllm-workspace/tests",
-        commands=["pytest -v -s test_a.py test_b.py"],
-        automatic_shard=True,
-        source_file_dependencies=["vllm/"],
-        mirror={
-            "amd": {
+@pytest.mark.parametrize(
+    "target, queue, options",
+    [
+        (
+            "kernels",
+            "l4-k8s",
+            {
+                "label": ":nvidia: (L4) Kernels",
+                "key": "kernels",
+                "device": "l4",
+                "timeout_in_minutes": 45,
+            },
+        ),
+        (
+            "amd-kernels",
+            "amd_mi300_1",
+            {
+                "key": "kernels",
+                "label": "Kernels",
+                "device": "l4",
+                "mirror": {
+                    "amd": {
+                        "device": "mi300_1",
+                        "dind": False,
+                        "automatic_shard": True,
+                        "timeout_in_minutes": 60,
+                    }
+                },
+            },
+        ),
+        (
+            "mi300-kernels",
+            "amd_mi300_1",
+            {
+                "label": "MI300 Kernels",
+                "key": "mi300-kernels",
                 "device": "mi300_1",
                 "dind": False,
-                "automatic_shard": True,
                 "timeout_in_minutes": 60,
-            }
-        },
-    )
-
-    fake_global_config["list_file_diff"] = ["vllm/foo.py"]
-    bootstrap_groups = buildkite_step.convert_group_step_to_buildkite_step(
-        {"Kernels": [step]}
-    )
-    bootstrap_amd = [
-        s.dict(exclude_none=True)
-        for g in bootstrap_groups
-        for s in g.steps
-        if s.key == "amd-kernels"
-    ][0]
-    assert bootstrap_amd["parallelism"] == 2
-
-    fetches.clear()
-    fake_global_config["list_file_diff"] = ["unrelated.py"]
-    groups = buildkite_step.convert_group_step_to_buildkite_step({"Kernels": [step]})
-    _, deferred = buildkite_step.split_deferred_steps(groups)
-    assert fetches == []
-
-    write_deferred_steps(deferred, ".buildkite")
-    artifact_dir = tmp_path / ".buildkite" / unblock_jobs.DEFERRED_DIR
-    agent = FakeAgent({"more-jobs-job-amd-kernels": "amd-kernels"})
-    monkeypatch.setattr(unblock_jobs.subprocess, "run", agent.run)
-    unblock_jobs.main(["unblock_jobs.py", "1", str(artifact_dir)])
-
-    assert fetches == [("amd-kernels", "amd_mi300_1")]
-    (upload,) = agent.uploads
-    unblocked_amd = _step_from_groups(upload["steps"], "amd-kernels")
-    assert unblocked_amd == bootstrap_amd
-
-
-def test_deferred_step_parity_amd_standalone(tmp_path, monkeypatch, fake_global_config):
-    """A deferred standalone AMD GPU step sharded by unblock_jobs matches
-    bootstrap sharding byte-for-byte."""
+            },
+        ),
+    ],
+    ids=["nvidia", "amd-mirror", "amd-standalone"],
+)
+def test_deferred_step_parity(
+    tmp_path, monkeypatch, fake_global_config, target, queue, options
+):
+    """Picking a deferred step produces the same job as selecting it at bootstrap."""
     _make_test_tree(tmp_path)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("BUILDKITE_JOB_ID", raising=False)
-    monkeypatch.delenv("NOAUTO", raising=False)
-    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
+    for name in ("BUILDKITE_JOB_ID", "NOAUTO", "VLLM_CI_RUNTIME_SHARD"):
+        monkeypatch.delenv(name, raising=False)
 
-    monkeypatch.setattr(
-        runtime_shard, "fetch_timings", lambda step_key, queue: _two_shard_timings()
-    )
+    fetches = []
 
+    def fake_fetch(step_key, queue):
+        fetches.append((step_key, getattr(queue, "value", queue)))
+        return _two_shard_timings()
+
+    monkeypatch.setattr(runtime_shard, "fetch_timings", fake_fetch)
     step = Step(
-        label="MI300 Kernels",
-        key="mi300-kernels",
-        device="mi300_1",
-        dind=False,
         working_dir="/vllm-workspace/tests",
         commands=["pytest -v -s test_a.py test_b.py"],
         automatic_shard=True,
-        timeout_in_minutes=60,
         source_file_dependencies=["vllm/"],
+        **options,
     )
 
-    fake_global_config["list_file_diff"] = ["vllm/foo.py"]
-    bootstrap_groups = buildkite_step.convert_group_step_to_buildkite_step(
-        {"AMD": [step]}
-    )
-    bootstrap_amd = bootstrap_groups[0].steps[0].dict(exclude_none=True)
-    assert bootstrap_amd["parallelism"] == 2
+    def render(changed_file):
+        fake_global_config["list_file_diff"] = [changed_file]
+        return buildkite_step.convert_group_step_to_buildkite_step({"Kernels": [step]})
 
-    fake_global_config["list_file_diff"] = ["unrelated.py"]
-    groups = buildkite_step.convert_group_step_to_buildkite_step({"AMD": [step]})
-    _, deferred = buildkite_step.split_deferred_steps(groups)
+    groups = render("vllm/foo.py")
+    selected = next(s for group in groups for s in group.steps if s.key == target)
+    assert selected.parallelism == 2
+    assert fetches.count((target, queue)) == 1
+    coverage_step = buildkite_step.shard_coverage_check_step(groups)
+    bootstrap = coverage_step.model_dump(exclude_none=True)
 
+    fetches.clear()
+    runnable, deferred = buildkite_step.split_deferred_steps(render("unrelated.py"))
+    assert runnable == []
+    assert fetches == []
     write_deferred_steps(deferred, ".buildkite")
-    artifact_dir = tmp_path / ".buildkite" / unblock_jobs.DEFERRED_DIR
-    agent = FakeAgent({"more-jobs-job-mi300-kernels": "mi300-kernels"})
+    artifacts = tmp_path / ".buildkite" / unblock_jobs.DEFERRED_DIR
+    for name in unblock_jobs.ARTIFACT_FILES:
+        assert (artifacts / name).is_file()
+
+    agent = FakeAgent({f"more-jobs-job-{target}": target})
     monkeypatch.setattr(unblock_jobs.subprocess, "run", agent.run)
-    unblock_jobs.main(["unblock_jobs.py", "1", str(artifact_dir)])
-
+    unblock_jobs.main(["unblock_jobs.py", "1", str(artifacts)])
+    assert fetches == [(target, queue)]
     (upload,) = agent.uploads
-    unblocked_amd = _step_from_groups(upload["steps"], "mi300-kernels")
-    assert unblocked_amd == bootstrap_amd
+    picked = _step_from_groups(upload["steps"], target)
+    assert "deferred_shard" not in picked
+    assert picked == selected.model_dump(exclude_none=True)
+
+    (coverage,) = [g for g in upload["steps"] if g.get("group") == "Coverage"]
+    (check,) = coverage["steps"]
+    assert check["key"] == "runtime-shard-coverage-check-more-jobs-1"
+    assert check["label"] == ":mag: Check every test ran (more jobs #1)"
+    assert check["agents"] == {"queue": "small_cpu_queue_premerge"}
+    assert check["timeout_in_minutes"] == 15
+    assert check["depends_on"] == [target]
+    assert check["allow_dependency_failure"] is True
+    assert check["soft_fail"] is False
+    for field in ("commands", "retry"):
+        assert check[field] == bootstrap[field]
+    script = "RUNTIME_SHARD_COVERAGE_SCRIPT"
+    steps = "RUNTIME_SHARD_COVERAGE_STEPS"
+    assert check["env"][script] == bootstrap["env"][script]
+    # Bootstrap can also include the mirror's parent. We picked just one job.
+    expected = json.loads(bootstrap["env"][steps])
+    assert json.loads(check["env"][steps]) == {target: expected[target]}
 
 
-def test_unblock_sharding_modes_fallbacks_and_rounds(tmp_path, monkeypatch, capsys):
-    """Covers shadow mode, off override, planning failure (never blocks upload),
-    single-shard plan, fallback warning, and per-round coverage check keys."""
-    annotations = []
-    monkeypatch.setattr(
-        runtime_shard,
-        "annotate",
-        lambda key, text, style: annotations.append((key, text, style)),
-    )
-    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
+def _shard_entry(key, mode="on"):
+    return {
+        "group": "Kernels",
+        "step": {
+            "label": f"Step {key}",
+            "key": key,
+            "commands": [
+                "echo '+++ :test_tube: Command (1/1): pytest test_a.py test_b.py'",
+                "pytest test_a.py test_b.py",
+            ],
+        },
+        "shard": {
+            "mode": mode,
+            "queue": "l4-k8s",
+            "commands": ["pytest test_a.py test_b.py"],
+            "working_dir": "/vllm-workspace/tests",
+            "timeout_in_minutes": 45,
+            "checkout": "/vllm-workspace",
+        },
+    }
 
-    def make_entry(key, mode="on"):
-        return {
-            "group": "Kernels",
-            "step": {
-                "label": f"Step {key}",
-                "key": key,
-                "commands": [
-                    "echo '+++ :test_tube: Command (1/1): pytest test_a.py test_b.py'",
-                    "pytest test_a.py test_b.py",
-                ],
-            },
-            "shard": {
-                "mode": mode,
-                "queue": "l4-k8s",
-                "commands": ["pytest test_a.py test_b.py"],
-                "working_dir": "/vllm-workspace/tests",
-                "timeout_in_minutes": 45,
-                "checkout": "/vllm-workspace",
-            },
-        }
-
-    # 1. Shadow mode: info annotation, stays 1 job, no coverage check.
-    plan_2 = {
+@pytest.fixture
+def two_shard_plan():
+    return {
         "shards": 2,
         "commands": [
             {
@@ -591,109 +495,86 @@ def test_unblock_sharding_modes_fallbacks_and_rounds(tmp_path, monkeypatch, caps
         "overBudget": False,
         "setupSeconds": 60,
     }
-    monkeypatch.setattr(
-        runtime_shard, "plan_step", lambda *a, **kw: (plan_2, "planned 2 shards")
-    )
-    entry = make_entry("shadow-step", mode="shadow")
-    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
-    assert "parallelism" not in entry["step"]
-    assert annotations[-1] == ("shadow-step", "(shadow) planned 2 shards", "info")
-    assert "planned 2 shards" in capsys.readouterr().out
 
-    # 1b. VLLM_CI_RUNTIME_SHARD=shadow overrides mode="on"; =on overrides mode="shadow".
-    monkeypatch.setenv("VLLM_CI_RUNTIME_SHARD", "shadow")
-    entry = make_entry("override-shadow", mode="on")
-    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
-    assert "parallelism" not in entry["step"]
-    assert annotations[-1] == ("override-shadow", "(shadow) planned 2 shards", "info")
 
-    monkeypatch.setenv("VLLM_CI_RUNTIME_SHARD", "on")
-    entry = make_entry("override-on", mode="shadow")
+@pytest.mark.parametrize(
+    "mode, override, expected",
+    [
+        ("shadow", None, "shadow"),
+        ("on", "shadow", "shadow"),
+        ("shadow", "on", "on"),
+        ("on", "off", "off"),
+        ("on", "OFF", "invalid"),
+    ],
+)
+def test_sharding_mode(
+    monkeypatch, tmp_path, capsys, two_shard_plan, mode, override, expected
+):
+    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
+    if override:
+        monkeypatch.setenv("VLLM_CI_RUNTIME_SHARD", override)
+    entry = _shard_entry("kernels", mode)
     entry["step"]["soft_fail"] = True
-    res = unblock_jobs.shard_entry(entry, str(tmp_path))
-    assert res is not None and res[0] == "override-on"
-    assert res[1][0]["soft_fail"] is True
-    assert entry["step"]["parallelism"] == 2
-    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
+    plan = Mock(return_value=(two_shard_plan, "planned 2 shards"))
+    annotate = Mock()
+    monkeypatch.setattr(runtime_shard, "plan_step", plan)
+    monkeypatch.setattr(runtime_shard, "annotate", annotate)
 
-    # 2. VLLM_CI_RUNTIME_SHARD=off skips planning completely.
-    monkeypatch.setenv("VLLM_CI_RUNTIME_SHARD", "off")
-    called = []
-    monkeypatch.setattr(
-        runtime_shard, "plan_step", lambda *a, **kw: called.append(a) or (plan_2, "x")
-    )
-    entry = make_entry("off-step")
-    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
-    assert called == []
-    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
+    result = unblock_jobs.shard_entry(entry, str(tmp_path))
+    output = capsys.readouterr().out
+    if expected == "on":
+        key, commands = result
+        assert key == "kernels"
+        assert commands[0]["soft_fail"] is True
+        assert entry["step"]["parallelism"] == 2
+        return
 
-    # 2b. Invalid non-empty VLLM_CI_RUNTIME_SHARD (e.g. OFF) warns and stays 1 job.
-    monkeypatch.setenv("VLLM_CI_RUNTIME_SHARD", "OFF")
-    called.clear()
-    entry = make_entry("bad-override")
-    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
-    assert called == []
-    assert "is not on, shadow or off" in capsys.readouterr().out
-    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
-
-    # 3. Planning failure (None): warning annotation, stays 1 job.
-    annotations.clear()
-    monkeypatch.setattr(
-        runtime_shard, "plan_step", lambda *a, **kw: (None, "no plan (boom)")
-    )
-    entry = make_entry("fail-step")
-    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
+    assert result is None
     assert "parallelism" not in entry["step"]
-    assert annotations == [("fail-step", "no plan (boom)", "warning")]
+    if expected == "shadow":
+        assert "planned 2 shards" in output
+        annotate.assert_called_once_with("kernels", "(shadow) planned 2 shards", "info")
+    else:
+        plan.assert_not_called()
+        assert ("is not on, shadow or off" in output) == (expected == "invalid")
 
-    # 3b. Single-shard plan: stays 1 job, no warning annotation, no coverage check.
-    annotations.clear()
-    plan_1 = {**plan_2, "shards": 1}
-    monkeypatch.setattr(
-        runtime_shard, "plan_step", lambda *a, **kw: (plan_1, "1 shard fits")
-    )
-    entry = make_entry("one-shard")
-    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is None
-    assert "parallelism" not in entry["step"]
-    assert annotations == []
 
-    # 3c. Over-budget plan with 2 shards: warning annotation AND still shards.
-    annotations.clear()
-    over_plan = {**plan_2, "overBudget": True}
-    monkeypatch.setattr(
-        runtime_shard, "plan_step", lambda *a, **kw: (over_plan, "over budget")
-    )
-    entry = make_entry("over-step")
-    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is not None
-    assert entry["step"]["parallelism"] == 2
-    assert annotations == [("over-step", "over budget", "warning")]
+@pytest.mark.parametrize(
+    "changes, shards, warn",
+    [
+        (None, 1, True),
+        ({"shards": 1}, 1, False),
+        ({"overBudget": True}, 2, True),
+        ({"setupSeconds": runtime_shard.MAX_SETUP_SECONDS + 1}, 2, True),
+        ({"fallbackPlan": True}, 2, True),
+    ],
+    ids=["no-plan", "fits", "over-budget", "slow-setup", "fallback"],
+)
+def test_plan_warnings(monkeypatch, tmp_path, two_shard_plan, changes, shards, warn):
+    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
+    plan = None if changes is None else {**two_shard_plan, **changes}
+    monkeypatch.setattr(runtime_shard, "plan_step", Mock(return_value=(plan, "summary")))
+    annotate = Mock()
+    monkeypatch.setattr(runtime_shard, "annotate", annotate)
 
-    # 3d. Excessive setup time with 2 shards: warning annotation AND still shards.
-    annotations.clear()
-    slow_setup_plan = {**plan_2, "setupSeconds": runtime_shard.MAX_SETUP_SECONDS + 1}
-    monkeypatch.setattr(
-        runtime_shard, "plan_step", lambda *a, **kw: (slow_setup_plan, "slow setup")
-    )
-    entry = make_entry("slow-setup-step")
-    assert unblock_jobs.shard_entry(entry, str(tmp_path)) is not None
-    assert entry["step"]["parallelism"] == 2
-    assert annotations == [("slow-setup-step", "slow setup", "warning")]
+    entry = _shard_entry("kernels")
+    result = unblock_jobs.shard_entry(entry, str(tmp_path))
+    if shards == 1:
+        assert result is None
+        assert "parallelism" not in entry["step"]
+    else:
+        assert result is not None
+        assert entry["step"]["parallelism"] == shards
+    if warn:
+        annotate.assert_called_once_with("kernels", "summary", "warning")
+    else:
+        annotate.assert_not_called()
 
-    # 4. Fallback plan with 2 shards: warning annotation AND still shards.
-    annotations.clear()
-    fallback_plan = {**plan_2, "fallbackPlan": True}
-    monkeypatch.setattr(
-        runtime_shard, "plan_step", lambda *a, **kw: (fallback_plan, "fallback 2 shards")
-    )
-    entry = make_entry("fb-step")
-    res = unblock_jobs.shard_entry(entry, str(tmp_path))
-    assert res is not None
-    assert entry["step"]["parallelism"] == 2
-    assert annotations == [("fb-step", "fallback 2 shards", "warning")]
 
-    # 5. Multi-round: round 1 and round 2 get distinct coverage check keys.
+def test_rounds_have_separate_coverage_checks(tmp_path, monkeypatch, two_shard_plan):
+    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
     monkeypatch.setattr(
-        runtime_shard, "plan_step", lambda *a, **kw: (plan_2, "planned 2 shards")
+        runtime_shard, "plan_step", lambda *a, **kw: (two_shard_plan, "planned 2 shards")
     )
     (tmp_path / unblock_jobs.DEFERRED_FILE).write_text(
         json.dumps(
@@ -701,7 +582,7 @@ def test_unblock_sharding_modes_fallbacks_and_rounds(tmp_path, monkeypatch, caps
                 "source_job": "job-1",
                 "queue": "q",
                 "artifact_dir": ".buildkite/deferred",
-                "steps": [make_entry("a"), make_entry("b")],
+                "steps": [_shard_entry("a"), _shard_entry("b")],
             }
         )
     )
