@@ -271,46 +271,6 @@ def shard_entry(
     return step_key, runtime_shard.coverage_commands(result, bool(step.get("soft_fail")))
 
 
-def coverage_check_step(
-    coverage_steps: Dict[str, List[Dict[str, Any]]],
-    round_number: int,
-    artifact_dir: str,
-    queue: str,
-    retry: Optional[Dict[str, Any]] = None,
-    timeout_in_minutes: int = 15,
-) -> Dict[str, Any]:
-    """The coverage check step for sharded steps uploaded in this round."""
-    source_path = os.path.join(artifact_dir, COVERAGE_SCRIPT_FILE)
-    if not os.path.exists(source_path):
-        source_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), COVERAGE_SCRIPT_FILE
-        )
-    with open(source_path) as f:
-        coverage_source = f.read()
-    runtime_shard = _load_runtime_shard()
-    step: Dict[str, Any] = {
-        "label": f":mag: Check every test ran (more jobs #{round_number})",
-        "key": f"{COVERAGE_KEY}-{round_number}",
-        "env": {
-            "RUNTIME_SHARD_COVERAGE_STEPS": json.dumps(coverage_steps),
-            "RUNTIME_SHARD_COVERAGE_SCRIPT": runtime_shard.pack(coverage_source),
-        },
-        "agents": {"queue": queue},
-        "commands": [
-            "python3 -I -c 'import base64,json,os,zlib;"
-            "exec(json.loads(zlib.decompress(base64.b64decode("
-            'os.environ["RUNTIME_SHARD_COVERAGE_SCRIPT"]))))\''
-        ],
-        "depends_on": list(coverage_steps),
-        "allow_dependency_failure": True,
-        "soft_fail": False,
-        "timeout_in_minutes": timeout_in_minutes,
-    }
-    if retry:
-        step["retry"] = retry
-    return step
-
-
 def _grouped(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for entry in entries:
@@ -369,27 +329,21 @@ def main(argv: List[str]) -> None:
 
     groups = _grouped(selected)
     if coverage_steps:
-        groups.append(
-            {
-                "group": deferred.get("coverage_group", "Coverage"),
-                "steps": [
-                    coverage_check_step(
-                        coverage_steps,
-                        round_number,
-                        artifact_dir,
-                        deferred["queue"],
-                        deferred.get("coverage_retry"),
-                        deferred.get("coverage_timeout_in_minutes", 15),
-                    )
-                ],
-            }
+        check = _load_runtime_shard().coverage_step(
+            coverage_steps,
+            key=f"{COVERAGE_KEY}-{round_number}",
+            label=f":mag: Check every test ran (more jobs #{round_number})",
+            queue=deferred["queue"],
+            retry=deferred["coverage_retry"],
+            timeout_in_minutes=deferred["coverage_timeout_in_minutes"],
         )
+        groups.append({"group": deferred["coverage_group"], "steps": [check]})
     if remaining:
         groups.append(
             more_jobs_group(
                 remaining,
                 round_number + 1,
-                deferred.get("artifact_dir", artifact_dir),
+                deferred["artifact_dir"],
                 deferred["source_job"],
                 deferred["queue"],
             )

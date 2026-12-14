@@ -1031,33 +1031,17 @@ def shard_coverage_check_step(
             )
     if not steps:
         return None
-    source_path = os.path.join(
-        os.path.dirname(__file__), "runtime_shard_coverage.py"
-    )
-    with open(source_path) as f:
-        coverage_source = f.read()
     on_main = get_global_config()["branch"] == "main"
     queue = AgentQueue.SMALL_CPU_POSTMERGE if on_main else AgentQueue.SMALL_CPU_PREMERGE
-    retry = ensure_infra_failure_retry(None)
-    return BuildkiteCommandStep(
-        label=":mag: Check every test ran",
+    check = runtime_shard.coverage_step(
+        steps,
         key="runtime-shard-coverage-check",
-        env={
-            "RUNTIME_SHARD_COVERAGE_STEPS": json.dumps(steps),
-            "RUNTIME_SHARD_COVERAGE_SCRIPT": runtime_shard.pack(coverage_source),
-        },
-        agents={"queue": queue.value},
-        commands=[
-            'python3 -I -c \'import base64,json,os,zlib;'
-            'exec(json.loads(zlib.decompress(base64.b64decode('
-            'os.environ["RUNTIME_SHARD_COVERAGE_SCRIPT"]))))\'',
-        ],
-        depends_on=list(steps),
-        allow_dependency_failure=True,
-        soft_fail=False,
+        label=":mag: Check every test ran",
+        queue=queue.value,
         timeout_in_minutes=COVERAGE_TIMEOUT_MINUTES,
-        retry=retry,
+        retry=ensure_infra_failure_retry(None),
     )
+    return BuildkiteCommandStep(**check)
 
 
 def _kernrec_finish_command() -> str:

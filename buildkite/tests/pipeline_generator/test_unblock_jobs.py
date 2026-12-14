@@ -181,6 +181,18 @@ def test_only_the_first_job_of_a_group_carries_its_heading():
     ]
 
 
+def _manifest(entries):
+    return {
+        "source_job": "job-1",
+        "queue": "q",
+        "artifact_dir": ".buildkite/deferred",
+        "coverage_group": "Coverage",
+        "coverage_timeout_in_minutes": 17,
+        "coverage_retry": {"automatic": True},
+        "steps": entries,
+    }
+
+
 def test_main_uploads_picks_then_offers_the_rest(tmp_path, monkeypatch):
     entries = [
         _entry("image", group="Build"),
@@ -189,7 +201,7 @@ def test_main_uploads_picks_then_offers_the_rest(tmp_path, monkeypatch):
         _entry("c"),
     ]
     (tmp_path / unblock_jobs.DEFERRED_FILE).write_text(
-        json.dumps({"source_job": "job-1", "queue": "q", "steps": entries})
+        json.dumps(_manifest(entries))
     )
     agent = FakeAgent({"more-jobs-job-a": "a"})
     monkeypatch.setattr(unblock_jobs.subprocess, "run", agent.run)
@@ -221,7 +233,7 @@ def test_main_uploads_picks_then_offers_the_rest(tmp_path, monkeypatch):
 
 def test_submitting_nothing_offers_the_same_jobs_again(tmp_path, monkeypatch):
     (tmp_path / unblock_jobs.DEFERRED_FILE).write_text(
-        json.dumps({"source_job": "job-1", "queue": "q", "steps": [_entry("a")]})
+        json.dumps(_manifest([_entry("a")]))
     )
     agent = FakeAgent({})
     monkeypatch.setattr(unblock_jobs.subprocess, "run", agent.run)
@@ -571,21 +583,36 @@ def test_plan_warnings(monkeypatch, tmp_path, two_shard_plan, changes, shards, w
         annotate.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "missing",
+    ["artifact_dir", "coverage_group", "coverage_retry", "coverage_timeout_in_minutes"],
+)
+def test_incomplete_manifest_stops_before_upload(
+    tmp_path, monkeypatch, two_shard_plan, missing
+):
+    monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
+    monkeypatch.setattr(
+        runtime_shard, "plan_step", Mock(return_value=(two_shard_plan, "ok"))
+    )
+    manifest = _manifest([_shard_entry("a"), _shard_entry("b")])
+    del manifest[missing]
+    (tmp_path / unblock_jobs.DEFERRED_FILE).write_text(json.dumps(manifest))
+    agent = FakeAgent({"more-jobs-job-a": "a"})
+    monkeypatch.setattr(unblock_jobs.subprocess, "run", agent.run)
+
+    with pytest.raises(KeyError, match=missing):
+        unblock_jobs.main(["unblock_jobs.py", "1", str(tmp_path)])
+    assert not agent.uploads
+    assert unblock_jobs.UPLOADED_META_KEY not in agent.meta_data
+
+
 def test_rounds_have_separate_coverage_checks(tmp_path, monkeypatch, two_shard_plan):
     monkeypatch.delenv("VLLM_CI_RUNTIME_SHARD", raising=False)
     monkeypatch.setattr(
         runtime_shard, "plan_step", lambda *a, **kw: (two_shard_plan, "planned 2 shards")
     )
-    (tmp_path / unblock_jobs.DEFERRED_FILE).write_text(
-        json.dumps(
-            {
-                "source_job": "job-1",
-                "queue": "q",
-                "artifact_dir": ".buildkite/deferred",
-                "steps": [_shard_entry("a"), _shard_entry("b")],
-            }
-        )
-    )
+    entries = [_shard_entry("a"), _shard_entry("b")]
+    (tmp_path / unblock_jobs.DEFERRED_FILE).write_text(json.dumps(_manifest(entries)))
     agent = FakeAgent({"more-jobs-job-a": "a"})
     monkeypatch.setattr(unblock_jobs.subprocess, "run", agent.run)
     unblock_jobs.main(["unblock_jobs.py", "1", str(tmp_path)])
@@ -593,8 +620,8 @@ def test_rounds_have_separate_coverage_checks(tmp_path, monkeypatch, two_shard_p
         agent.uploads[-1]["steps"], "runtime-shard-coverage-check-more-jobs-1"
     )
     assert cov1["depends_on"] == ["a"]
-    assert cov1["timeout_in_minutes"] == 15
-    assert "retry" not in cov1
+    assert cov1["timeout_in_minutes"] == 17
+    assert cov1["retry"] == {"automatic": True}
     assert any(g.get("group") == "Coverage" for g in agent.uploads[-1]["steps"])
     # Round 2's upload command uses the original artifact_dir, not tmp_path.
     upload2 = _step_from_groups(agent.uploads[-1]["steps"], "upload-more-jobs-2")

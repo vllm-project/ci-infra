@@ -1126,6 +1126,39 @@ def apply_plan(
     return result["shards"], shard_job_setup(checkout) + sharded_commands, env
 
 
+def coverage_step(
+    coverage_steps: Dict[str, List[Dict[str, Any]]],
+    *,
+    key: str,
+    label: str,
+    queue: str,
+    timeout_in_minutes: int,
+    retry: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build a coverage job for the shards in this pipeline upload."""
+    with open(os.path.join(os.path.dirname(__file__), "runtime_shard_coverage.py")) as f:
+        coverage_source = f.read()
+    return {
+        "label": label,
+        "key": key,
+        "env": {
+            "RUNTIME_SHARD_COVERAGE_STEPS": json.dumps(coverage_steps),
+            "RUNTIME_SHARD_COVERAGE_SCRIPT": pack(coverage_source),
+        },
+        "agents": {"queue": queue},
+        "commands": [
+            "python3 -I -c 'import base64,json,os,zlib;"
+            "exec(json.loads(zlib.decompress(base64.b64decode("
+            'os.environ["RUNTIME_SHARD_COVERAGE_SCRIPT"]))))\''
+        ],
+        "depends_on": list(coverage_steps),
+        "allow_dependency_failure": True,
+        "soft_fail": False,
+        "timeout_in_minutes": timeout_in_minutes,
+        "retry": retry,
+    }
+
+
 def coverage_commands(plan: Dict[str, Any], soft_fail: bool) -> List[Dict[str, Any]]:
     """Command metadata a shard coverage check needs for one sharded step."""
     return [
