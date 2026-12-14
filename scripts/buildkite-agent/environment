@@ -186,10 +186,20 @@ if [[ -n "$IMAGE" ]] && (( SLICES_PER_GPU > 0 )); then
   # A host-level `docker system prune -af` deletes the image but not the marker,
   # so the marker counts only while the image is still here. Trusting a stale one
   # would send every agent past the lock to pull at once in the docker plugin.
-  # Expected stderr is "No such image"; any other failure takes the locked path,
-  # whose pull reports it.
-  image_present() { docker image inspect "$IMAGE" >/dev/null 2>&1; }
-  if [[ -f "$DONE_FILE" ]] && image_present; then
+  # Only Docker's "No such image" means missing; any other inspect error keeps
+  # trusting the marker, as before, and says so.
+  image_missing() {
+    local err
+    err=$(docker image inspect "$IMAGE" 2>&1 >/dev/null) && return 1
+    [[ "$err" == *"No such image"* ]] && return 0
+    echo "WARNING: docker image inspect $IMAGE failed, trusting its done marker: $err" >&2
+    return 1
+  }
+  marker_stale=""
+  if [[ -f "$DONE_FILE" ]] && image_missing; then
+    marker_stale=1
+  fi
+  if [[ -f "$DONE_FILE" && -z "$marker_stale" ]]; then
     echo "Image $IMAGE already pulled (done marker exists), skipping pull."
   else
     pull_image() { docker pull "$IMAGE" || { rm -f "$ECR_LOGIN_MARKER"; return 1; }; }
@@ -205,8 +215,8 @@ if [[ -n "$IMAGE" ]] && (( SLICES_PER_GPU > 0 )); then
         exit 205
       fi
     fi
-    # Dropped only under the lock, so a fresh marker a puller just wrote stays.
-    if [[ -f "$DONE_FILE" ]] && ! image_present; then
+    # Checked again under the lock, so a marker a puller wrote since stays.
+    if [[ -n "$marker_stale" && -f "$DONE_FILE" ]] && image_missing; then
       echo "Image $IMAGE has a done marker but is not on this host; pulling it again."
       rm -f "$DONE_FILE"
     fi

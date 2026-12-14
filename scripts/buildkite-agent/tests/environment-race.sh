@@ -27,7 +27,7 @@ stub nvidia-ctk 'for n in {1..20}; do echo "nvidia.com/gpu=MIG-$n"; done'
 # directory during the pull, as the daily image cleanup can. `docker image
 # inspect` finds the image once a pull has succeeded ($tmp/have-image).
 stub docker "[[ \$1 == login ]] && { cat >/dev/null; mkdir -p \$DOCKER_CONFIG; echo \"\\\"\${!#}\\\": {}\" >>\$DOCKER_CONFIG/config.json; exit 0; }
-[[ \$1 == image && \$2 == inspect ]] && { [[ -f $tmp/have-image ]]; exit; }
+[[ \$1 == image && \$2 == inspect ]] && { [[ -f $tmp/have-image ]] && exit 0; echo 'Error response from daemon: No such image' >&2; exit 1; }
 echo pull >>$tmp/pulls
 mkdir $tmp/pulling 2>/dev/null || echo overlap >>$tmp/overlaps
 [[ -z \${DELETE_LOCKS:-} ]] || rm -rf $tmp/locks
@@ -55,6 +55,7 @@ run_jobs() {
 }
 count() { cat "$tmp/$1" 2>/dev/null | wc -l | tr -d ' '; }
 statuses() { cat "$tmp"/status.* | sort -u | tr '\n' ' '; }
+reported() { ls "$tmp"/status.* 2>/dev/null | wc -l | tr -d ' '; }
 check() { [[ "$2" == "$3" ]] || { echo "FAIL $1: got '$2', want '$3'"; exit 1; }; }
 
 # The pull works: one job pulls and every other job uses its image.
@@ -67,7 +68,9 @@ printf 'PASS %s\n' pull-works
 # under the lock and the others wait, rather than all skipping the lock and
 # pulling at once in the docker plugin.
 STALE_MARKER=1 run_jobs 20
+check stale-marker-reported "$(reported)" 20
 check stale-marker-status "$(statuses)" '0 '
+check stale-marker-kept "$(ls "$tmp/locks" | grep -c '\.done$')" 1
 check stale-marker-pulls "$(count pulls)" 1
 check stale-marker-overlaps "$(count overlaps)" 0
 printf 'PASS %s\n' stale-marker
