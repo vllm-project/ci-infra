@@ -18,12 +18,14 @@ FNREC_ENV_VAR = "VLLM_CI_FNREC"
 
 
 def _enabled(env_var: str) -> bool:
-    """`env_var` is "1" and this is not an AITER nightly build.
+    """`env_var` is "1" and this is not an AITER or ROCm nightly build.
 
-    The AITER nightly tests an unreleased AITER, so its records would
-    mislead the selector.
+    Those test an unreleased AITER or ROCm, so their records would mislead
+    the selector.
     """
-    return os.getenv(env_var, "") == "1" and os.getenv("AITER_NIGHTLY", "") != "1"
+    return os.getenv(env_var, "") == "1" and not (
+        os.getenv("AITER_NIGHTLY", "") == "1" or os.getenv("ROCM_TOT", "") == "1"
+    )
 
 
 def kernrec_enabled() -> bool:

@@ -140,8 +140,9 @@ def rocm_build_layout() -> bool:
 
 def rocm_ci_repo() -> str:
     """The trust rule: only non-PR builds of vllm-project/vllm main, not the
-    AITER nightly, write rocm/vllm-ci. A build triggered from another build is
-    excluded: a PR job can upload a trigger step with any branch and commit."""
+    AITER or ROCm nightly, write rocm/vllm-ci. A build triggered from another
+    build is excluded: a PR job can upload a trigger step with any branch and
+    commit."""
     repo = os.getenv("BUILDKITE_REPO", "")
     trusted = (
         os.getenv("BUILDKITE_PULL_REQUEST") == "false"
@@ -150,6 +151,7 @@ def rocm_ci_repo() -> str:
         and not os.getenv("BUILDKITE_TRIGGERED_FROM_BUILD_ID")
         and re.search(r"[/:]vllm-project/vllm(\.git)?$", repo)
         and os.getenv("AITER_NIGHTLY") != "1"
+        and os.getenv("ROCM_TOT") != "1"
     )
     return "rocm/vllm-ci" if trusted else "rocm/vllm-dev"
 
@@ -275,6 +277,23 @@ def runs_on(platform: Optional[Platform], device: Optional[str]) -> bool:
 
 def valid_amd_gpu_devices() -> List[str]:
     return list(AMD_DEVICE_CONFIGS)
+
+
+# The vLLM script each AMD nightly needs; without it the nightly would test the pinned stack.
+AMD_NIGHTLY_SCRIPTS = {
+    "AITER_NIGHTLY": ".buildkite/scripts/rocm/build.sh",
+    "ROCM_TOT": ".buildkite/scripts/rocm/select_rocm_nightly.py",
+}
+
+
+def amd_nightly(config: dict) -> Optional[str]:
+    """The flag of the scheduled AMD nightly this build is, if any: the newest
+    ROCm (ROCM_TOT) or AITER (AITER_NIGHTLY)."""
+    if config.get("rocm_tot") == "1":
+        return "ROCM_TOT"
+    if config.get("aiter_nightly") == "1":
+        return "AITER_NIGHTLY"
+    return None
 
 
 def runs_in_aiter_nightly(device: Optional[str]) -> bool:

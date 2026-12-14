@@ -28,6 +28,7 @@ class GlobalConfig(TypedDict):
     nightly: Optional[str] = "0"
     torch_nightly: Optional[str] = "0"
     aiter_nightly: Optional[str] = "0"
+    rocm_tot: Optional[str] = "0"
     run_all: bool = False
     # run_all comes only from cuda_only_run_all_patterns files: AMD steps skip it.
     cuda_only_run_all: bool = False
@@ -93,6 +94,7 @@ def init_global_config(pipeline_config_path: str):
         nightly=os.getenv("NIGHTLY", "0"),
         torch_nightly=os.getenv("TORCH_NIGHTLY", "0"),
         aiter_nightly=os.getenv("AITER_NIGHTLY", "0"),
+        rocm_tot=os.getenv("ROCM_TOT", "0"),
         run_all=run_all,
         cuda_only_run_all=run_all
         and not _should_run_all(

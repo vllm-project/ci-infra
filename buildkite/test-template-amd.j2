@@ -320,6 +320,7 @@ rocm/vllm-ci:build-$BUILDKITE_BUILD_ID
           queue: amd-cpu
       {% endif %}
 
+    {% set amd_nightly = aiter_nightly == "1" or rocm_tot == "1" %}
     {% for step in steps %}
     {# In the AITER nightly, only the GPUs AITER prebuilds kernels for:
        MI300 (gfx942) and MI355 (gfx950), AITER_ROCM_ARCH in Dockerfile.rocm_base. #}
@@ -365,7 +366,7 @@ rocm/vllm-ci:build-$BUILDKITE_BUILD_ID
       {# A step is normally gated behind an Unblock button when it is optional or
          the change does not touch its files. A scheduled build of main has no
          change and nobody to click, so in the AITER nightly nothing is gated. #}
-      {% if aiter_nightly == "1" %}{% set step_gated = false %}{% endif %}
+      {% if amd_nightly %}{% set step_gated = false %}{% endif %}
       {% if step_gated %}
       - block: "Run {{ step.label }}"
         depends_on: image-build-amd

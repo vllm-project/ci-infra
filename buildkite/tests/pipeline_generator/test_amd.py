@@ -109,6 +109,7 @@ def build_sh_layout(tmp_path, monkeypatch):
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "false")
     monkeypatch.setenv("BUILDKITE_BRANCH", "main")
     monkeypatch.delenv("AITER_NIGHTLY", raising=False)
+    monkeypatch.delenv("ROCM_TOT", raising=False)
     monkeypatch.delenv("BUILDKITE_SOURCE", raising=False)
     monkeypatch.delenv("BUILDKITE_TRIGGERED_FROM_BUILD_ID", raising=False)
     return monkeypatch
@@ -121,6 +122,7 @@ def build_sh_layout(tmp_path, monkeypatch):
         ({"BUILDKITE_PULL_REQUEST": "42"}, "rocm/vllm-dev"),
         ({"BUILDKITE_REPO": "git@github.com:someone/vllm.git"}, "rocm/vllm-dev"),
         ({"AITER_NIGHTLY": "1"}, "rocm/vllm-dev"),
+        ({"ROCM_TOT": "1"}, "rocm/vllm-dev"),
         ({"BUILDKITE_BRANCH": "releases/v0.99"}, "rocm/vllm-dev"),
         # A trigger step uploaded by a PR job can build main with any commit.
         ({"BUILDKITE_SOURCE": "trigger_job"}, "rocm/vllm-dev"),
