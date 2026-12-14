@@ -27,8 +27,9 @@ stub nvidia-smi "N=smi FAIL=\${FAIL_SMI:-0} T=$tmp; $counted; echo '  MIG 1g.18g
 # A login records its registry in the Docker config, as docker login does.
 # `docker image inspect` finds the image unless IMAGE_GONE=1 (a prune deleted it)
 # or it is among the first $MISSING_INSPECTS calls (another job pulled it since);
-# INSPECT_ERROR=1 fails it with a daemon error instead of "No such image".
-stub docker "[[ \$1 == login ]] && { cat >/dev/null; mkdir -p \$DOCKER_CONFIG; echo \"\\\"\${!#}\\\": {}\" >>\$DOCKER_CONFIG/config.json; exit 0; }; [[ \$1 == image && \$2 == inspect ]] && { n=\$(cat $tmp/inspect.log 2>/dev/null | wc -l); echo \"\$*\" >>$tmp/inspect.log; [[ -z \${INSPECT_ERROR:-} ]] || { echo 'Cannot connect to the Docker daemon' >&2; exit 1; }; [[ -z \${IMAGE_GONE:-} ]] && (( n >= \${MISSING_INSPECTS:-0} )) && exit 0; echo \"Error response from daemon: No such image: \$3\" >&2; exit 1; }; N=pull FAIL=\${FAIL_PULL:-0} T=$tmp; $counted"
+# INSPECT_ERROR=1 fails it with a daemon error instead of "No such image", from
+# call $INSPECT_ERROR_FROM on (default the first).
+stub docker "[[ \$1 == login ]] && { cat >/dev/null; mkdir -p \$DOCKER_CONFIG; echo \"\\\"\${!#}\\\": {}\" >>\$DOCKER_CONFIG/config.json; exit 0; }; [[ \$1 == image && \$2 == inspect ]] && { n=\$(cat $tmp/inspect.log 2>/dev/null | wc -l); echo \"\$*\" >>$tmp/inspect.log; [[ -z \${INSPECT_ERROR:-} ]] || (( n < \${INSPECT_ERROR_FROM:-0} )) || { echo 'Cannot connect to the Docker daemon' >&2; exit 1; }; [[ -z \${IMAGE_GONE:-} ]] && (( n >= \${MISSING_INSPECTS:-0} )) && exit 0; echo \"Error response from daemon: No such image: \$3\" >&2; exit 1; }; N=pull FAIL=\${FAIL_PULL:-0} T=$tmp; $counted"
 stub sleep "echo \$1 >>$tmp/sleep.log"
 # WAITER=1 loses the non-blocking lock; WAITER_DONE=<file> is created when the blocking wait ends.
 # LOGIN_WAITER=1 loses the non-blocking try for the ECR login lock, then gets it;
@@ -83,7 +84,7 @@ run mark-write-fails-down 205 - '2 4 8 16 ' FAIL_PULL=99 MARK_FAILS=1
 run waiter-fails-fast 205 '' ''  WAITER=1
 [[ $(calls pull) -eq 0 ]] || { echo "FAIL waiter-fails-fast: pull called $(calls pull) times"; exit 1; }
 run waiter-sees-done 0 '' '' WAITER=1 WAITER_DONE="/tmp/docker-pull-locks/test_image_$$.lock.done"
-[[ $(calls pull) -eq 0 ]] || { echo "FAIL waiter-sees-done: pulled"; exit 1; }
+[[ $(calls pull) -eq 0 && $(calls inspect) -eq 0 ]] || { echo "FAIL waiter-sees-done: $(calls pull) pulls, $(calls inspect) inspects"; exit 1; }
 
 # A done marker counts only while its image is on the host: a host-level
 # `docker system prune -af` deletes the image and leaves the marker.
@@ -95,6 +96,10 @@ KEEP_DONE=1 run marker-with-image-skips-pull 0 '' ''
 touch "$done_file"
 KEEP_DONE=1 run stale-marker-pulls-again 0 '' '' IMAGE_GONE=1
 [[ $(calls pull) -eq 1 && $(calls inspect) -eq 2 && -f $done_file ]] || { echo "FAIL stale-marker-pulls-again: $(calls pull) pulls, $(calls inspect) inspects, marker $( [[ -f $done_file ]] && echo kept || echo gone)"; exit 1; }
+# The whole life of a marker: written by a pull, hit, made stale by a prune,
+# replaced by one pull, hit again.
+KEEP_DONE=1 run repulled-marker-is-a-hit 0 '' ''
+[[ $(calls pull) -eq 0 && $(calls inspect) -eq 1 ]] || { echo "FAIL repulled-marker-is-a-hit: $(calls pull) pulls"; exit 1; }
 # Missing at the first look, pulled by another job before this one got the lock:
 # the fresh marker stays, nothing is pulled, and the next job is a cache hit.
 touch "$done_file"
@@ -107,6 +112,11 @@ KEEP_DONE=1 run refreshed-marker-is-a-hit 0 '' ''
 KEEP_DONE=1 run inspect-error-trusts-marker 0 '' '' INSPECT_ERROR=1
 [[ $(calls pull) -eq 0 && -f $done_file ]] || { echo "FAIL inspect-error-trusts-marker: $(calls pull) pulls"; exit 1; }
 grep -q 'WARNING: docker image inspect .* failed, trusting its done marker' "$tmp/stderr" || { echo "FAIL inspect-error-trusts-marker: no warning"; exit 1; }
+# Missing at the first look, then a daemon error under the lock: the marker is
+# kept rather than deleted on an answer that is not "No such image".
+KEEP_DONE=1 run stale-then-inspect-error 0 '' '' MISSING_INSPECTS=1 INSPECT_ERROR=1 INSPECT_ERROR_FROM=1
+[[ $(calls pull) -eq 0 && $(calls inspect) -eq 2 && -f $done_file ]] || { echo "FAIL stale-then-inspect-error: $(calls pull) pulls, $(calls inspect) inspects"; exit 1; }
+grep -q 'WARNING: docker image inspect' "$tmp/stderr" || { echo "FAIL stale-then-inspect-error: no warning"; exit 1; }
 # The stale marker is dropped, so a failed pull leaves none for the next job to trust.
 touch "$done_file"
 KEEP_DONE=1 run stale-marker-pull-fails 205 - - IMAGE_GONE=1 FAIL_PULL=99

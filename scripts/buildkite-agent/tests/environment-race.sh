@@ -11,7 +11,8 @@ real_sleep=$(command -v sleep)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
-sed -e "s#/usr/local/libexec/#$dir/#" -e "s#/tmp/docker-pull-locks#$tmp/locks#" \
+# The hook's 30-s inspect limit is cut to 1 s so a hung inspect test is quick.
+sed -e "s#/usr/local/libexec/#$dir/#" -e "s#/tmp/docker-pull-locks#$tmp/locks#" -e "s#timeout 30 docker#timeout 1 docker#" \
     -e "s#/tmp/buildkite-ecr-login#$tmp/ecr-login#" \
     "$dir/environment" >"$tmp/environment"
 
@@ -26,8 +27,14 @@ stub nvidia-ctk 'for n in {1..20}; do echo "nvidia.com/gpu=MIG-$n"; done'
 # already running, which records an overlap. DELETE_LOCKS deletes the lock
 # directory during the pull, as the daily image cleanup can. `docker image
 # inspect` finds the image once a pull has succeeded ($tmp/have-image).
+# DELETE_LOCKS_ON_INSPECT deletes the lock directory during an inspect;
+# inspect call $INSPECT_HANG_FROM and later ones hang for 5 s.
 stub docker "[[ \$1 == login ]] && { cat >/dev/null; mkdir -p \$DOCKER_CONFIG; echo \"\\\"\${!#}\\\": {}\" >>\$DOCKER_CONFIG/config.json; exit 0; }
-[[ \$1 == image && \$2 == inspect ]] && { [[ -f $tmp/have-image ]] && exit 0; echo 'Error response from daemon: No such image' >&2; exit 1; }
+[[ \$1 == image && \$2 == inspect ]] && {
+  n=\$(cat $tmp/inspects 2>/dev/null | wc -l); echo inspect >>$tmp/inspects
+  [[ -z \${DELETE_LOCKS_ON_INSPECT:-} ]] || rm -rf $tmp/locks
+  [[ -z \${INSPECT_HANG_FROM:-} ]] || (( n < INSPECT_HANG_FROM )) || $real_sleep 5
+  [[ -f $tmp/have-image ]] && exit 0; echo 'Error response from daemon: No such image' >&2; exit 1; }
 echo pull >>$tmp/pulls
 mkdir $tmp/pulling 2>/dev/null || echo overlap >>$tmp/overlaps
 [[ -z \${DELETE_LOCKS:-} ]] || rm -rf $tmp/locks
@@ -40,7 +47,7 @@ exit \${PULL_STATUS:-0}"
 run_jobs() {
     local jobs=$1 n
     shift
-    rm -rf "$tmp"/status.* "$tmp"/pulls "$tmp"/overlaps "$tmp"/pulling "$tmp"/locks "$tmp"/aws "$tmp"/docker "$tmp"/ecr-login.* "$tmp"/have-image
+    rm -rf "$tmp"/status.* "$tmp"/pulls "$tmp"/overlaps "$tmp"/pulling "$tmp"/locks "$tmp"/aws "$tmp"/docker "$tmp"/ecr-login.* "$tmp"/have-image "$tmp"/inspects
     # STALE_MARKER=1: a prune deleted the image and left its done marker.
     [[ -z ${STALE_MARKER:-} ]] || { mkdir -p "$tmp/locks"; touch "$tmp/locks/test_image_1.lock.done"; }
     for (( n = 1; n <= jobs; n++ )); do
@@ -74,6 +81,24 @@ check stale-marker-kept "$(ls "$tmp/locks" | grep -c '\.done$')" 1
 check stale-marker-pulls "$(count pulls)" 1
 check stale-marker-overlaps "$(count overlaps)" 0
 printf 'PASS %s\n' stale-marker
+
+# The daily cleanup deletes the lock directory while a job inspects a stale
+# marker: the job still opens its lock and pulls.
+STALE_MARKER=1 run_jobs 1 DELETE_LOCKS_ON_INSPECT=1
+check locks-deleted-on-inspect-status "$(statuses)" '0 '
+check locks-deleted-on-inspect-pulls "$(count pulls)" 1
+printf 'PASS %s\n' locks-deleted-on-inspect
+
+# A daemon that does not answer an inspect: the job gives up after the limit and
+# trusts the marker, at the first look and under the lock.
+for from in 0 1; do
+    start=$SECONDS
+    STALE_MARKER=1 run_jobs 1 INSPECT_HANG_FROM=$from
+    check "inspect-hangs-$from-status" "$(statuses)" '0 '
+    check "inspect-hangs-$from-pulls" "$(count pulls)" 0
+    (( SECONDS - start < 4 )) || { echo "FAIL inspect-hangs-$from: took $(( SECONDS - start )) s"; exit 1; }
+    printf 'PASS %s\n' "inspect-hangs-$from"
+done
 
 # The pull fails: never two pulls at once, and the waiters fail rather than
 # each repeat five attempts, which would be 100 pulls.

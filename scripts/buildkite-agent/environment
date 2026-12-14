@@ -180,17 +180,17 @@ fi
 # other pipelines on its queue (perf-eval) have no CI image to pre-pull.
 if [[ -n "$IMAGE" ]] && (( SLICES_PER_GPU > 0 )); then
   LOCK_DIR="/tmp/docker-pull-locks"
-  mkdir -p "$LOCK_DIR"
   LOCK_FILE="${LOCK_DIR}/$(echo "$IMAGE" | tr '/:' '__').lock"
   DONE_FILE="${LOCK_FILE}.done"
   # A host-level `docker system prune -af` deletes the image but not the marker,
   # so the marker counts only while the image is still here. Trusting a stale one
   # would send every agent past the lock to pull at once in the docker plugin.
-  # Only Docker's "No such image" means missing; any other inspect error keeps
+  # Only Docker's "No such image" means missing; any other inspect error, or a
+  # daemon too slow to answer in 30 s (it would hold the pull lock), keeps
   # trusting the marker, as before, and says so.
   image_missing() {
     local err
-    err=$(docker image inspect "$IMAGE" 2>&1 >/dev/null) && return 1
+    err=$(timeout 30 docker image inspect "$IMAGE" 2>&1 >/dev/null) && return 1
     [[ "$err" == *"No such image"* ]] && return 0
     echo "WARNING: docker image inspect $IMAGE failed, trusting its done marker: $err" >&2
     return 1
@@ -203,6 +203,8 @@ if [[ -n "$IMAGE" ]] && (( SLICES_PER_GPU > 0 )); then
     echo "Image $IMAGE already pulled (done marker exists), skipping pull."
   else
     pull_image() { docker pull "$IMAGE" || { rm -f "$ECR_LOGIN_MARKER"; return 1; }; }
+    # Created just before opening: the daily image cleanup can delete it any time.
+    mkdir -p "$LOCK_DIR"
     exec 9>"$LOCK_FILE"
     if ! flock -n 9; then
       echo "Waiting for another agent to finish pulling $IMAGE..."
