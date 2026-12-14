@@ -152,8 +152,6 @@ class FakeAgent:
         returncode = 0
         if command[1:3] == ["meta-data", "keys"]:
             stdout = "\n".join(self.meta_data)
-        elif command[1:3] == ["meta-data", "exists"]:
-            returncode = 0 if command[3] in self.meta_data else 100
         elif command[1:3] == ["meta-data", "get"]:
             stdout = self.meta_data[command[3]]
         elif command[1:3] == ["meta-data", "set"]:
@@ -765,9 +763,6 @@ def test_unblock_jobs_runs_standalone_without_pipeline_generator_on_sys_path(
     fake_bk.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "meta-data" ] && [ "$2" = "keys" ]; then echo "more-jobs-job-kernels"; exit 0; fi\n'
-        'if [ "$1" = "meta-data" ] && [ "$2" = "exists" ]; then\n'
-        '  [ "$3" = "more-jobs-job-kernels" ] && exit 0 || exit 100\n'
-        "fi\n"
         'if [ "$1" = "meta-data" ] && [ "$2" = "get" ]; then echo "kernels"; exit 0; fi\n'
         'if [ "$1" = "meta-data" ] && [ "$2" = "set" ]; then exit 0; fi\n'
         f'if [ "$1" = "pipeline" ] && [ "$2" = "upload" ]; then cp "$3" "{uploaded_file}"; exit 0; fi\n'

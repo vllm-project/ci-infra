@@ -268,8 +268,7 @@ def shard_entry(
     if runtime_shard.COVERAGE_ARTIFACT_PATH not in artifact_paths:
         artifact_paths.append(runtime_shard.COVERAGE_ARTIFACT_PATH)
     step["artifact_paths"] = artifact_paths
-    plan = runtime_shard.unpack(env[runtime_shard.PLAN_ENV])
-    return step_key, runtime_shard.coverage_commands(plan, bool(step.get("soft_fail")))
+    return step_key, runtime_shard.coverage_commands(result, bool(step.get("soft_fail")))
 
 
 def coverage_check_step(
@@ -330,12 +329,9 @@ def _meta_data_keys() -> Set[str]:
     )
 
 
-def _meta_data_get(key: str) -> str:
-    # `exists` exits 100 for a key that was never set.
-    exists = subprocess.run(["buildkite-agent", "meta-data", "exists", key])
-    if exists.returncode == 100:
+def _meta_data_get(key: str, keys: Set[str]) -> str:
+    if key not in keys:
         return ""
-    exists.check_returncode()
     return subprocess.run(
         ["buildkite-agent", "meta-data", "get", key],
         check=True,
@@ -350,18 +346,18 @@ def main(argv: List[str]) -> None:
     with open(os.path.join(artifact_dir, DEFERRED_FILE)) as f:
         deferred = json.load(f)
 
-    uploaded = set(_meta_data_get(UPLOADED_META_KEY).split())
+    # One listing covers the history, free text and all checkboxes.
+    keys = _meta_data_keys()
+    uploaded = set(_meta_data_get(UPLOADED_META_KEY, keys).split())
     entries = [e for e in deferred["steps"] if e["step"]["key"] not in uploaded]
     # A multiple select stores its values newline-separated; the text field
     # takes keys one per line, or separated by spaces or commas.
     picked = set(
-        _meta_data_get(_round_key(FIELD_KEY, round_number)).replace(",", " ").split()
+        _meta_data_get(_round_key(FIELD_KEY, round_number), keys).replace(",", " ").split()
     )
     # One lookup per ticked box, not per job: an unticked one sets no key.
-    ticked = _meta_data_keys()
     for key, _, _ in _job_fields(entries, round_number):
-        if key in ticked:
-            picked.update(_meta_data_get(key).split())
+        picked.update(_meta_data_get(key, keys).split())
     selected, remaining = pick(entries, picked)
 
     coverage_steps: Dict[str, List[Dict[str, Any]]] = {}

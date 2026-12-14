@@ -48,18 +48,17 @@ import urllib.parse
 import urllib.request
 import zlib
 from collections import Counter
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
-
-if TYPE_CHECKING:
-    from constants import AgentQueue
+from typing import Any, Dict, List, Optional, Tuple
 
 TIMINGS_URL = "https://ci.vllm.ai/api/timings/latest"
 # When a step moves to the dedicated HAMi queue, main has no passing builds on
 # the new queue yet. Fall back to the unshared queue on HTTP 404 so day-1 runs
 # keep their shard plan; once main passes on the HAMi queue, the primary read
 # returns 200 and plans from shared-run timings automatically.
-TIMINGS_FALLBACK_QUEUE: Dict[AgentQueue, AgentQueue] = {
-    AgentQueue.B200_K8S_HAMI: AgentQueue.B200_K8S,
+# AgentQueue is a str enum. Use its wire values so the standalone uploader
+# can use the same fallback without importing the generator.
+TIMINGS_FALLBACK_QUEUE = {
+    "b200-k8s-hami": "b200-k8s",
 }
 # A first read can take over 15 s when the endpoint's cache is cold; the retry
 # waits longer.
@@ -347,9 +346,7 @@ def discover(command: str, cwd: str, root: str) -> Dict:
     return {"files": files, "selected": selected}
 
 
-def fetch_timings(
-    step_key: str, queue: Union["AgentQueue", str]
-) -> Optional[Dict]:
+def fetch_timings(step_key: str, queue: str) -> Optional[Dict]:
     """Main's per-file medians for the step on `queue`, with per-test medians
     for the files over one shard's budget; None if the endpoint has none or is
     down.
@@ -373,7 +370,7 @@ def fetch_timings(
         return None
     query = {
         "stepKey": step_key,
-        "queue": queue.value if hasattr(queue, "value") else str(queue),
+        "queue": getattr(queue, "value", queue),
         "testsOverMs": (MAX_SHARD_SECONDS - MAX_SETUP_SECONDS) * 1000,
     }
     url = TIMINGS_URL + "?" + urllib.parse.urlencode(query)
@@ -914,7 +911,7 @@ def plan_step(
     commands: List[str],
     working_dir: Optional[str],
     root: str,
-    queue: Union["AgentQueue", str],
+    queue: str,
     timeout_in_minutes: Optional[int] = None,
 ) -> Tuple[Optional[Dict], str]:
     """Plan an enrolled step from the checkout at `root`.
