@@ -393,9 +393,9 @@ HAMI_GPUMEM_MIB = {
     "kernels-minimax-m3-attention-b200": 8192,
     "fusion-and-compile-unit-tests-2xb200": 8192,
     "kernels-fusedmoe-layer-test-2-b200s": 24576,
-    "fusion-e2e-tp2-b200": 90000,
-    "preload-mooncake-store-2xb200": 65536,
-    "nemotron-shortcut-unit-tests-b200": 90000,
+    "fusion-e2e-tp2-b200": 24576,
+    "preload-mooncake-store-2xb200": 32768,
+    "nemotron-shortcut-unit-tests-b200": 18432,
 }
 
 # Steps whose quota was staged on more than one GPU, with that GPU count. Every

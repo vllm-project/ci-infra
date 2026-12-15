@@ -96,9 +96,9 @@ def test_arm_cpu_plugin_has_no_gpus_and_mounts_the_agent_hf_cache(
         ("kernels-minimax-m3-attention-b200", 1, 8192),
         ("fusion-and-compile-unit-tests-2xb200", 1, 8192),
         ("kernels-fusedmoe-layer-test-2-b200s", 2, 24576),
-        ("fusion-e2e-tp2-b200", 2, 90000),
-        ("preload-mooncake-store-2xb200", 2, 65536),
-        ("nemotron-shortcut-unit-tests-b200", 2, 90000),
+        ("fusion-e2e-tp2-b200", 2, 24576),
+        ("preload-mooncake-store-2xb200", 2, 32768),
+        ("nemotron-shortcut-unit-tests-b200", 2, 18432),
     ],
 )
 def test_listed_b200_step_gets_a_hami_share_on_the_sharing_node(
