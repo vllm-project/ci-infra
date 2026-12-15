@@ -385,10 +385,10 @@ intel_gpu_k8s_plugin_template = {
 # the pilot is extended.
 HAMI_GPUMEM_MIB = {
     "v1-attention-b200": 32768,
-    "kernels-root-misc-test-b200": 73728,
+    "kernels-root-misc-test-b200": 24576,
     "kimi-k3-unit-tests-b200": 6144,
     "kernels-mhc-test-b200": 4096,
-    "kernels-b200": 90000,
+    "kernels-b200": 49152,
     "deepseek-v4-kernel-test-b200": 8192,
     "kernels-minimax-m3-attention-b200": 8192,
     "fusion-and-compile-unit-tests-2xb200": 8192,

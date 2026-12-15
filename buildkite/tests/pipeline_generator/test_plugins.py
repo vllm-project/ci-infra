@@ -88,10 +88,10 @@ def test_arm_cpu_plugin_has_no_gpus_and_mounts_the_agent_hf_cache(
     ("key", "gpus", "gpumem_mib"),
     [
         ("v1-attention-b200", 1, 32768),
-        ("kernels-root-misc-test-b200", 1, 73728),
+        ("kernels-root-misc-test-b200", 1, 24576),
         ("kimi-k3-unit-tests-b200", 1, 6144),
         ("kernels-mhc-test-b200", 1, 4096),
-        ("kernels-b200", 1, 90000),
+        ("kernels-b200", 1, 49152),
         ("deepseek-v4-kernel-test-b200", 1, 8192),
         ("kernels-minimax-m3-attention-b200", 1, 8192),
         ("fusion-and-compile-unit-tests-2xb200", 1, 8192),
