@@ -43,6 +43,7 @@ from buildkite_step import (
 )
 from constants import AgentQueue, Platform
 from recorder_switches import fnrec_enabled
+import reuse_gate
 import runtime_shard
 import selector_gate
 from global_config import (
@@ -250,7 +251,9 @@ class PipelineGenerator:
                 # Every step stays in the pipeline; the rest are deferred
                 # (_step_should_run), so "Run more jobs" still offers them.
                 _, scheduled = select_steps_and_dependencies(
-                    steps, global_config["selector_step_keys"], include_hami_mirrors=True
+                    steps,
+                    global_config["selector_step_keys"],
+                    include_hami_mirrors=True,
                 )
                 global_config["selector_step_keys"] = scheduled
             steps, selected_step_keys = select_steps_and_dependencies(
@@ -297,9 +300,21 @@ class PipelineGenerator:
             for group_step in buildkite_group_steps
             for step in group_step.steps
         }
+        reuse = None
+        if not batch and reuse_gate.mode():
+            reuse = _reuse_passed_steps(all_steps, buildkite_group_steps)
         buildkite_group_steps, deferred_group_steps = split_deferred_steps(
             buildkite_group_steps
         )
+        if reuse is not None:
+            # Only what is still left out: a reused step that a running step
+            # needs is back in the pipeline and runs.
+            record, applied = reuse
+            reuse_gate.publish(
+                record,
+                applied & _keys_of(deferred_group_steps),
+                output_dir_path,
+            )
 
         if batch:
             scheduled_step_keys = [
@@ -395,6 +410,52 @@ class PipelineGenerator:
                 buildkite_steps_dict, f, sort_keys=False, default_flow_style=False
             )
         return
+
+
+def _reuse_dependencies(steps: List[Step]) -> Dict[str, Optional[List[str]]]:
+    """Step key -> the source_file_dependencies that decide whether it runs,
+    for every key the generator emits (AMD mirrors and HAMi mirrors too)."""
+    out: Dict[str, Optional[List[str]]] = {}
+    for step in steps:
+        key = step.key or _generate_step_key(step.label)
+        out[key] = step.source_file_dependencies
+        amd = (step.mirror or {}).get("amd")
+        if amd:
+            effective = _get_amd_mirror_effective_step(step, amd)
+            out[effective.key] = effective.source_file_dependencies
+    return out
+
+
+def _keys_of(groups: List[BuildkiteGroupStep]) -> FrozenSet[str]:
+    return frozenset(step.key for group in groups for step in group.steps if step.key)
+
+
+def _reuse_passed_steps(
+    all_steps: List[Step], groups: List[BuildkiteGroupStep]
+) -> Tuple[dict, FrozenSet[str]]:
+    """Incremental CI (reuse_gate.py): defer, when on, the steps that passed in
+    the PR's previous build and that the PR's own changes since do not reach."""
+    global_config = get_global_config()
+    candidates = [
+        step.key
+        for group in groups
+        for step in group.steps
+        if step.key and not step.deferred
+    ]
+    record = reuse_gate.decide(
+        global_config,
+        global_config.get("pr_labels") or [],
+        candidates,
+        _reuse_dependencies(all_steps),
+        _source_file_dependencies_match,
+        _matches_run_all_patterns,
+    )
+    applied = (
+        reuse_gate.apply(groups, record["reused"])
+        if record["mode"] == "on"
+        else frozenset()
+    )
+    return record, applied
 
 
 def _skips_ci_as_empty_batch(global_config: dict) -> bool:
@@ -966,7 +1027,8 @@ def select_steps_and_dependencies(
         selected_step_keys.update(
             step.key
             for step in steps
-            if isinstance(step, HamiMirrorStep) and step.source_key in selected_step_keys
+            if isinstance(step, HamiMirrorStep)
+            and step.source_key in selected_step_keys
         )
 
     selected = [
