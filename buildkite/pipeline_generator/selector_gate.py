@@ -178,8 +178,11 @@ def skip_reason(
 
 def diff_base(global_config: Dict[str, Any]) -> Optional[str]:
     """The commit this build's diff starts from. On main the merge base is the
-    build's own commit, so it is the parent instead, which is what the
-    generator's own list_file_diff uses there (HEAD~1)."""
+    build's own commit, so it is the parent instead (HEAD~1), or the resolved
+    batch base commit when `VLLM_CI_MAIN_BATCH=1` is active."""
+    batch = global_config.get("main_batch")
+    if batch and batch.get("base_commit"):
+        return batch["base_commit"]
     if global_config.get("branch") != "main":
         return global_config.get("merge_base_commit")
     commit = global_config.get("commit")
@@ -199,7 +202,8 @@ def diff_base(global_config: Dict[str, Any]) -> Optional[str]:
 
 
 def base_record(global_config: Dict[str, Any], gate_mode: str) -> Dict[str, Any]:
-    return {
+    batch = global_config.get("main_batch")
+    record = {
         "version": RECORD_VERSION,
         "mode": gate_mode,
         "amd_mode": amd_mode(),
@@ -227,6 +231,14 @@ def base_record(global_config: Dict[str, Any], gate_mode: str) -> Dict[str, Any]
         "records": None,
         "seconds": None,
     }
+    if batch:
+        record["main_batch"] = {
+            "base_commit": batch.get("base_commit"),
+            "head_commit": batch.get("head_commit"),
+            "base_source": batch.get("base_source"),
+            "commit_count": len(batch.get("commits") or ()),
+        }
+    return record
 
 
 def decide(
@@ -244,14 +256,18 @@ def decide(
         record["skipped"] = why
         return record
     run_selector = run_selector or run_ci_select
+    is_batch = bool(global_config.get("main_batch"))
     started = time.time()
     try:
-        result = run_selector(
-            repo=os.getcwd(),
-            base=record["base"],
-            head=global_config["commit"],
-            pipeline=global_config["name"],
-        )
+        kwargs: Dict[str, Any] = {
+            "repo": os.getcwd(),
+            "base": record["base"],
+            "head": global_config["commit"],
+            "pipeline": global_config["name"],
+        }
+        if is_batch:
+            kwargs["batch"] = True
+        result = run_selector(**kwargs)
     except Exception as error:  # noqa: BLE001 - any failure keeps today's rules
         record["fallback"] = f"selector failed: {type(error).__name__}: {error}"[:2000]
         return record
@@ -418,9 +434,12 @@ def record_python(commit: str) -> str:
     return minor if supported else DEFAULT_SELECTOR_PYTHON
 
 
-def run_ci_select(repo: str, base: str, head: str, pipeline: str) -> Dict[str, Any]:
-    """Run `ci-select --emit-keys` on base...head with the latest published
-    recordings; returns the emission, the recordings' metadata and the log.
+def run_ci_select(
+    repo: str, base: str, head: str, pipeline: str, batch: bool = False
+) -> Dict[str, Any]:
+    """Run `ci-select` on base...head (or `ci-select batch` on base..head when
+    `batch=True`) with the latest published recordings; returns the emission,
+    the recordings' metadata and the log.
 
     Each recording's pointer is read once, first, and every download is pinned
     to it, so the record names what was loaded even if a publish lands mid-run.
@@ -508,18 +527,32 @@ def run_ci_select(repo: str, base: str, head: str, pipeline: str) -> Dict[str, A
         KERNEL_TABLE_ENV: cuda_table,
         KERNEL_MAP_ENV: cuda_map,
     }
-    select_cmd = run + [
-        "ci-select",
-        "--repo",
-        repo,
-        "--diff",
-        f"{base}...{head}",
-        "--emit-keys",
-        "--pipeline",
-        pipeline,
-        "--explain",
-        explain_path,
-    ]
+    if batch:
+        select_cmd = run + [
+            "ci-select",
+            "batch",
+            "--repo",
+            repo,
+            "--diff",
+            f"{base}..{head}",
+            "--pipeline",
+            pipeline,
+            "--explain",
+            explain_path,
+        ]
+    else:
+        select_cmd = run + [
+            "ci-select",
+            "--repo",
+            repo,
+            "--diff",
+            f"{base}...{head}",
+            "--emit-keys",
+            "--pipeline",
+            pipeline,
+            "--explain",
+            explain_path,
+        ]
     if records["kernrec_rocm"]:
         # Pass both kernel pairs through the selector's default loader env vars:
         # --kernel-table / --kernel-symbol-map load a single pair and would

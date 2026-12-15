@@ -26,6 +26,7 @@ _DEFAULTS = {
     "emit_keys": False,
     "pipeline": PR_PIPELINE,
     "no_base_worktree": False,
+    "codemap_only": False,
     "table": None,
     "kernel_table": None,
     "kernel_symbol_map": None,
@@ -90,6 +91,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pr_add_args(pr_p)
     pr_p.set_defaults(_mode="pr")
+    batch_p = sub.add_parser(
+        "batch",
+        parents=[common],
+        argument_default=argparse.SUPPRESS,
+        help="select per commit across BASE..HEAD, returning the union and PR attribution",
+    )
+    batch_p.add_argument(
+        "--codemap-only",
+        action="store_true",
+        help="run the code map alone without coverage/kernel records",
+    )
+    batch_p.add_argument("--table", type=Path, help="coverage table to read")
+    batch_p.add_argument(
+        "--kernel-table",
+        type=Path,
+        help="explicit kernel table override (default: CUDA and ROCm pairs)",
+    )
+    batch_p.add_argument(
+        "--kernel-symbol-map",
+        type=Path,
+        help="explicit kernel symbol map override (default: CUDA and ROCm pairs)",
+    )
+    batch_p.set_defaults(_mode="batch")
     parser.add_argument("--table", type=Path, help="coverage table to read")
     parser.add_argument(
         "--kernel-table",
@@ -142,6 +166,27 @@ def main(argv: list[str] | None = None) -> int:
     # worktree, "HEAD" and branch names resolve to the base and empty the diff.
     base = _rev_parse(repo, base)
     head = _rev_parse(repo, head)
+
+    if args._mode == "batch":
+        import json
+
+        from .batch import run_batch
+
+        result = run_batch(
+            repo,
+            base,
+            head,
+            args.pipeline,
+            codemap_only=args.codemap_only,
+            table_path=args.table,
+            kernel_table=args.kernel_table,
+            kernel_symbol_map=args.kernel_symbol_map,
+            no_base_worktree=args.no_base_worktree,
+            explain_path=getattr(args, "explain", None),
+        )
+        print(json.dumps(result, indent=1, sort_keys=True))
+        return 0
+
     paths = changed_paths(diff_files(repo, base, head))
     if not paths:
         print("no changed files", file=sys.stderr)

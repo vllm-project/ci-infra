@@ -648,8 +648,12 @@ def build_amd_step_options(
             # The per-build image holds /vllm-workspace; an emptyDir would hide it.
             pod = plugins[0]["kubernetes"]["podSpecPatch"]
             vm = pod["containers"][0]["volumeMounts"]
-            pod["containers"][0]["volumeMounts"] = [m for m in vm if m["name"] != AMD_NATIVE_WORKSPACE_VOLUME]
-            pod["volumes"] = [v for v in pod["volumes"] if v["name"] != AMD_NATIVE_WORKSPACE_VOLUME]
+            pod["containers"][0]["volumeMounts"] = [
+                m for m in vm if m["name"] != AMD_NATIVE_WORKSPACE_VOLUME
+            ]
+            pod["volumes"] = [
+                v for v in pod["volumes"] if v["name"] != AMD_NATIVE_WORKSPACE_VOLUME
+            ]
 
     if no_plugin:
         env = dict(extra_env or {}) or None
@@ -708,10 +712,37 @@ def _redefined_keys(
 def _diff_base_ref() -> Optional[str]:
     """The commit get_list_file_diff diffs against."""
     global_config = get_global_config()
+    batch = global_config.get("main_batch")
+    if batch and batch.get("base_commit"):
+        return batch["base_commit"]
     if global_config["branch"] == "main":
         return "HEAD~1"
     merge_base = global_config.get("merge_base_commit")
     return merge_base.strip() if merge_base else None
+
+
+@lru_cache(maxsize=None)
+def changed_step_keys_between(
+    path: str, base_ref: Optional[str], head_ref: Optional[str]
+) -> Optional[FrozenSet[str]]:
+    """`changed_step_keys` between two commits (for per-commit batch attribution)."""
+    if not base_ref or not head_ref:
+        return None
+    base = subprocess.run(
+        ["git", "show", f"{base_ref}:{path}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    head = subprocess.run(
+        ["git", "show", f"{head_ref}:{path}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if base.returncode == 0 and head.returncode == 0:
+        return changed_step_keys(base.stdout, head.stdout)
+    return None
 
 
 @lru_cache(maxsize=None)
