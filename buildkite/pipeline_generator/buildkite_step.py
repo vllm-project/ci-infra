@@ -402,6 +402,28 @@ def _uses_k8s_plugin(step: Step) -> bool:
     return step.device in K8S_PLUGIN_DEVICES
 
 
+# Postmerge canary only. The queue and pod must switch together.
+B300_HAMI_PILOTS = {
+    "kernels-mhc-test-b200",
+    "kernels-minimax-m3-attention-b200",
+    "kimi-k3-unit-tests-b200",
+}
+
+
+def _uses_verda_b300(step: Step) -> bool:
+    config = get_global_config()
+    return (
+        uses_b200_hami(step)
+        and step.key in B300_HAMI_PILOTS
+        and step.key
+        in map(str.strip, os.getenv("VLLM_CI_B300_HAMI_KEYS", "").split(","))
+        and config.get("github_repo_name") == "vllm-project/vllm"
+        and config["branch"] == "main"
+        and config.get("pull_request") == "false"
+        and config.get("torch_nightly") != "1"
+    )
+
+
 def _get_step_plugin(step: Step):
     # Use K8s plugin
     use_cpu = step.device in (
@@ -412,7 +434,9 @@ def _get_step_plugin(step: Step):
     use_arm64 = step.device in (DeviceType.DGX_SPARK, DeviceType.GH200)
     use_xpu = step.device == DeviceType.INTEL_GPU_K8S
     if _uses_k8s_plugin(step):
-        return get_k8s_plugin(step, get_image(use_cpu, xpu=use_xpu))
+        return get_k8s_plugin(
+            step, get_image(use_cpu, xpu=use_xpu), verda_b300=_uses_verda_b300(step)
+        )
     elif step.device == DeviceType.ARM_CPU:
         return {"docker#v5.2.0": get_docker_plugin(step, get_image(True, True))}
     else:
@@ -464,6 +488,8 @@ def get_agent_queue(step: Step):
     elif step.device == DeviceType.B200:
         return AgentQueue.B200
     elif step.device == DeviceType.B200_K8S:
+        if _uses_verda_b300(step):
+            return AgentQueue.B300_K8S_HAMI
         if uses_b200_hami(step):
             return AgentQueue.B200_K8S_HAMI
         return AgentQueue.B200_K8S

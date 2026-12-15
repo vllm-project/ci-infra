@@ -282,3 +282,64 @@ def test_listed_step_without_a_gpu_count_is_a_one_gpu_share(fake_global_config):
     limits = plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"]
     assert limits == {"nvidia.com/gpu": 1, "nvidia.com/gpumem": 32768}
     assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S_HAMI
+
+
+@pytest.mark.parametrize("key", sorted(buildkite_step.B300_HAMI_PILOTS))
+def test_verda_opt_in(fake_global_config, monkeypatch, key):
+    step = Step(label=key, key=key, device="b200-k8s")
+    fake_global_config["branch"] = "main"
+    monkeypatch.delenv("VLLM_CI_B300_HAMI_KEYS", raising=False)
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S_HAMI
+    monkeypatch.setenv("VLLM_CI_B300_HAMI_KEYS", f"other, {key}")
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B300_K8S_HAMI
+    image = "public.ecr.aws/example/ci:main"
+    monkeypatch.setattr(buildkite_step, "get_image", lambda *args, **kwargs: image)
+    pod = buildkite_step._get_step_plugin(step)["kubernetes"]["podSpec"]
+    assert pod["containers"][0]["image"] == image
+    assert pod["nodeSelector"] == {"gpu": "on", "vllm.ai/ci-pool": "verda-b300"}
+    assert pod["serviceAccountName"] == "b300-job"
+    assert pod["automountServiceAccountToken"] is False
+    assert "imagePullSecrets" not in pod
+    cmd = pod["containers"][0]
+    assert (
+        cmd["resources"]["limits"]["nvidia.com/gpumem"]
+        == k8s_plugin.HAMI_GPUMEM_MIB[key]
+    )
+    assert not {"NCCL_IB_HCA", "UCX_NET_DEVICES"} & {e["name"] for e in cmd["env"]}
+    fake_global_config["pull_request"] = "123"
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S_HAMI
+    assert (
+        buildkite_step._get_step_plugin(step)["kubernetes"]["podSpec"][
+            "serviceAccountName"
+        ]
+        == "b200-job"
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"branch": "release"},
+        {"torch_nightly": "1"},
+        {"github_repo_name": "vllm-project/other"},
+        {"pull_request": None},
+    ],
+)
+def test_verda_requires_upstream_postmerge(fake_global_config, monkeypatch, overrides):
+    fake_global_config["branch"] = "main"
+    fake_global_config.update(overrides)
+    key = "kernels-mhc-test-b200"
+    monkeypatch.setenv("VLLM_CI_B300_HAMI_KEYS", key)
+    step = Step(label=key, key=key, device="b200-k8s")
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S_HAMI
+
+
+def test_verda_requires_validated_key_and_gpu_count(fake_global_config, monkeypatch):
+    fake_global_config["branch"] = "main"
+    key = "kernels-mhc-test-b200"
+    other = "v1-attention-b200"
+    monkeypatch.setenv("VLLM_CI_B300_HAMI_KEYS", f"{key},{other}")
+    changed = Step(label=key, key=key, device="b200-k8s", num_devices=2)
+    unvalidated = Step(label=other, key=other, device="b200-k8s")
+    assert buildkite_step.get_agent_queue(changed) == AgentQueue.B200_K8S
+    assert buildkite_step.get_agent_queue(unvalidated) == AgentQueue.B200_K8S_HAMI
