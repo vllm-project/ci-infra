@@ -117,12 +117,10 @@ class PipelineGenerator:
         whatever it does not upload, bootstrap uploads with its pipeline."""
         keys: FrozenSet[str] = frozenset()
         try:
-            if _skips_ci_as_docs_only(get_global_config()):
+            steps = _load_steps(get_global_config(), images_only=True)
+            if steps is None:
                 print("All changes are doc-only: no images to build.")
             else:
-                steps = []
-                for job_dir in get_global_config()["job_dirs"]:
-                    steps.extend(read_steps_from_job_dir(job_dir))
                 keys = upload_image_steps_early(
                     steps, os.path.dirname(self.output_file_path)
                 )
@@ -133,28 +131,8 @@ class PipelineGenerator:
 
     def generate(self):
         global_config = get_global_config()
-        included = global_config.get("include_step_keys")
-        if included and global_config["only_step_keys"] is not None:
-            raise ValueError(
-                "VLLM_CI_INCLUDE_STEP_KEYS cannot be combined with VLLM_CI_ONLY_STEP_KEYS."
-            )
-
-        platform = global_config["platform"]
-        steps = []
-        for job_dir in global_config["job_dirs"]:
-            steps.extend(read_steps_from_job_dir(job_dir))
-        try:
-            _, included = select_steps_and_dependencies(steps, included, platform)
-        except ValueError as error:
-            _annotate_best_effort(
-                f"{error} Ignoring requested extra jobs; running normal CI.",
-                style="warning",
-            )
-            included = None
-        global_config["include_step_keys"] = included
-
-        # Skip if changes are doc-only (unless RUN_ALL is set)
-        if _skips_ci_as_docs_only(global_config):
+        steps = _load_steps(global_config)
+        if steps is None:
             print("List file diff: ", global_config["list_file_diff"])
             print("All changes are doc-only, skipping CI.")
             subprocess.run(
@@ -170,6 +148,7 @@ class PipelineGenerator:
                 f.write("true")
             return
 
+        platform = global_config["platform"]
         nightly_flag = amd_nightly(global_config)
         if nightly_flag and platform == Platform.CUDA:
             # TORCH_NIGHTLY also sets the platform to cuda (global_config.py).
@@ -209,7 +188,6 @@ class PipelineGenerator:
             else upload_image_steps_early(steps, os.path.dirname(self.output_file_path))
         )
         record = _selector_decision(steps)
-        scheduled = None
         try:
             if record is not None and record["applied"]:
                 # Validate the selector's keys and add their prerequisites.
@@ -233,32 +211,10 @@ class PipelineGenerator:
             record["fallback"] = f"generator rejected the selector's keys: {error}"
             global_config["selector_step_keys"] = None
             global_config["selector_amd_applied"] = False
-            scheduled = None
             steps, selected_step_keys = select_steps_and_dependencies(
                 steps, global_config["only_step_keys"], platform=platform
             )
         global_config["only_step_keys"] = selected_step_keys
-        if record is not None:
-            if scheduled is not None:
-                if record.get("amd_applied"):
-                    record["scheduled_keys"] = sorted(scheduled)
-                else:
-                    # The selector's choice plus the AMD steps today's rules run.
-                    amd = selector_gate.amd_keys(steps)
-                    record["scheduled_keys"] = sorted(
-                        set(scheduled) | (set(record["legacy_keys"]) & amd)
-                    )
-            else:
-                record["scheduled_keys"] = record["legacy_keys"]
-            if included:
-                record["included_keys"] = sorted(included)
-                record["scheduled_keys"] = sorted(
-                    set(record["scheduled_keys"]) | included
-                )
-            selector_gate.write_and_upload(
-                record, os.path.dirname(self.output_file_path)
-            )
-            selector_gate.annotate(record)
         grouped_steps = group_steps(steps)
 
         buildkite_group_steps = convert_group_step_to_buildkite_step(grouped_steps)
@@ -271,6 +227,17 @@ class PipelineGenerator:
         buildkite_group_steps, deferred_group_steps = split_deferred_steps(
             buildkite_group_steps
         )
+
+        if record is not None:
+            if included := global_config.get("include_step_keys"):
+                record["included_keys"] = sorted(included)
+            record["scheduled_keys"] = sorted(
+                step.key for group in buildkite_group_steps for step in group.steps
+            )
+            selector_gate.write_and_upload(
+                record, os.path.dirname(self.output_file_path)
+            )
+            selector_gate.annotate(record)
 
         # A recording build ends by collecting every job's recordings.
         # Both recorders share one group, so they don't make two groups
@@ -337,6 +304,38 @@ class PipelineGenerator:
                 buildkite_steps_dict, f, sort_keys=False, default_flow_style=False
             )
         return
+
+
+def _load_steps(
+    global_config: dict, *, images_only: bool = False
+) -> Optional[List[Step]]:
+    """Resolve extra jobs for both bootstrap steps. None means CI is skipped."""
+    if _skips_ci_as_docs_only(global_config):
+        return None
+    included = global_config.get("include_step_keys")
+    if included and global_config["only_step_keys"] is not None:
+        raise ValueError(
+            "VLLM_CI_INCLUDE_STEP_KEYS cannot be combined with VLLM_CI_ONLY_STEP_KEYS."
+        )
+
+    steps = []
+    for job_dir in global_config["job_dirs"]:
+        steps.extend(read_steps_from_job_dir(job_dir))
+    if included:
+        try:
+            _, global_config["include_step_keys"] = select_steps_and_dependencies(
+                steps, included, global_config["platform"]
+            )
+        except ValueError as error:
+            if not images_only:
+                _annotate_best_effort(
+                    f"{error} Ignoring requested extra jobs; running normal CI.",
+                    style="warning",
+                )
+            global_config["include_step_keys"] = None
+            if _skips_ci_as_docs_only(global_config):
+                return None
+    return steps
 
 
 def _skips_ci_as_docs_only(global_config: dict) -> bool:
@@ -631,6 +630,7 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
         return None
     amd_gate = selector_gate.amd_mode()
     global_config = get_global_config()
+    legacy = None
     try:
         for step in steps:
             if not step.key:
@@ -722,6 +722,8 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
         global_config["selector_step_keys"] = None
         global_config["selector_amd_applied"] = False
         record = selector_gate.base_record(global_config, gate)
+        if legacy is not None:
+            record["legacy_keys"] = sorted(set(legacy))
         record["fallback"] = f"gate error: {type(error).__name__}: {error}"[:2000]
         return record
 

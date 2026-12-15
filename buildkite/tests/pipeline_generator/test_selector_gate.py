@@ -1231,6 +1231,37 @@ def test_requested_jobs_run_beside_the_selectors(pr_config, monkeypatch, tmp_pat
     assert "test-a" not in _ready_keys(tmp_path)
 
 
+def test_requested_jobs_survive_a_malformed_selector_response(
+    pr_config, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        selector_gate, "run_ci_select", lambda **kw: {"emission": ["bad"]}
+    )
+    pr_config["include_step_keys"] = frozenset({"test-opt"})
+    _generate(pr_config, monkeypatch, tmp_path)
+
+    record = json.load(open(tmp_path / selector_gate.DECISION_FILE))
+    assert record["fallback"]
+    assert record["legacy_keys"] == ["image-build", "test-a"]
+    assert record["scheduled_keys"] == ["image-build", "test-a", "test-opt"]
+    assert {"image-build", "test-a", "test-opt"} <= _ready_keys(tmp_path)
+
+
+def test_noauto_records_requested_and_selected_jobs_as_deferred(
+    pr_config, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("NOAUTO", "1")
+    monkeypatch.setattr(selector_gate, "run_ci_select", _emission(["test-b"]))
+    pr_config["include_step_keys"] = frozenset({"test-opt"})
+    _generate(pr_config, monkeypatch, tmp_path)
+
+    record = json.load(open(tmp_path / selector_gate.DECISION_FILE))
+    assert record["selector_keys"] == ["test-b"]
+    assert record["included_keys"] == ["image-build", "test-opt"]
+    assert record["scheduled_keys"] == []
+    assert not {"image-build", "test-b", "test-opt"} & _ready_keys(tmp_path)
+
+
 def test_requested_jobs_stay_out_of_todays_rules(pr_config):
     pr_config["include_step_keys"] = frozenset({"test-opt", "test-b"})
     assert pg._legacy_keys(_steps_with_optional(), ["vllm/foo.py"]) == [
