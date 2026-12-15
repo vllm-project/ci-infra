@@ -29,7 +29,7 @@ from amd import (
     rocm_ci_repo,
     runs_on,
 )
-from step import Step
+from step import HAMI_MIRROR_QUEUES, HamiMirrorStep, Step
 from utils_lib.docker_utils import (
     get_image,
     get_ecr_cache_registry,
@@ -399,7 +399,7 @@ K8S_PLUGIN_DEVICES = (
 
 
 def _uses_k8s_plugin(step: Step) -> bool:
-    return step.device in K8S_PLUGIN_DEVICES
+    return isinstance(step, HamiMirrorStep) or step.device in K8S_PLUGIN_DEVICES
 
 
 def _get_step_plugin(step: Step):
@@ -420,6 +420,8 @@ def _get_step_plugin(step: Step):
 
 
 def get_agent_queue(step: Step):
+    if isinstance(step, HamiMirrorStep):
+        return HAMI_MIRROR_QUEUES[step.target]
     branch = get_global_config()["branch"]
     if step.device == DeviceType.AMD_CPU or step.device == DeviceType.AMD_CPU.value:
         return AgentQueue.AMD_CPU
@@ -616,6 +618,10 @@ def _amd_device(step: Step) -> Optional[str]:
 
 def _kernrec_applies(step: Step, setup_profile: SetupProfile = "nvidia") -> bool:
     """Whether the step can load a backend-specific kernel recorder."""
+    # The primary job owns selector recordings. Mirrors run the tests once
+    # without producing duplicate recorder artifacts.
+    if isinstance(step, HamiMirrorStep):
+        return False
     if setup_profile == "amd":
         enabled = (
             kernrec_amd_enabled()
@@ -756,6 +762,7 @@ def _fnrec_applies(step: Step, setup_profile: SetupProfile) -> bool:
     """
     return (
         fnrec_enabled()
+        and not isinstance(step, HamiMirrorStep)
         and setup_profile != "none"
         and not step.label.startswith(":docker:")
         and not (step.num_nodes and step.num_nodes >= 2)

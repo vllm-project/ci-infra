@@ -71,6 +71,7 @@ class AgentQueue(str, Enum):
     B200 = "B200"
     B200_K8S = "b200-k8s"
     B200_K8S_HAMI = "b200-k8s-hami"
+    B300_K8S_HAMI = "b300-k8s-hami"
     B300_8 = "b300-8"
     SMALL_CPU_PREMERGE = "small_cpu_queue_premerge"
     SMALL_CPU_POSTMERGE = "small_cpu_queue_postmerge"

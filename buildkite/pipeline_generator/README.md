@@ -82,6 +82,25 @@ repositories:
   premerge: "vllm-ci-test-repo"     # Used for PR/pre-merge builds
 ```
 
+## B300 HAMi mirrors
+
+Add a `b300` entry beside any existing mirrors on a keyed, single-GPU
+`b200-k8s` or `h100` step. Set the per-GPU memory limit in MiB.
+
+```yaml
+  mirror:
+    b300:
+      label: ":nvidia: (B300) Example kernels"
+      gpu_memory_mib: 4096
+```
+
+On upstream vLLM non-PR `main` builds outside Torch nightly, this adds
+`b300-<original-key>` on `b300-k8s-hami`. The mirror follows the original
+job's selection, commands, dependencies and timeout. It runs without
+automatic sharding or selector recording. The original job and other
+mirrors keep their settings. Retry a mirror by its generated key with
+`VLLM_CI_ONLY_STEP_KEYS`. Remove the YAML entry to stop generating it.
+
 ## Jobs that are not selected
 
 A step runs when its `source_file_dependencies` match the change (or on
