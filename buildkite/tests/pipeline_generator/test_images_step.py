@@ -142,11 +142,26 @@ def test_images_step_uploads_the_early_images_then_records_them(agent, tmp_path)
     assert "selector" not in kinds
 
 
-def test_images_step_uploads_nothing_for_a_doc_only_change(agent, tmp_path):
-    agent.config.update(docs_only_disable="0", list_file_diff=["docs/usage.md"])
+@pytest.mark.parametrize("included", [None, frozenset({"no-such-job"})])
+def test_images_step_uploads_nothing_for_a_doc_only_change(agent, tmp_path, included):
+    agent.config.update(
+        docs_only_disable="0",
+        list_file_diff=["docs/usage.md"],
+        include_step_keys=included,
+    )
     _generator(tmp_path).generate_images_only()
     assert _uploads(agent) == []
     assert agent.meta[pg.EARLY_IMAGES_META_KEY] == ""
+
+
+def test_images_step_builds_for_valid_requested_jobs_on_docs_only(agent, tmp_path):
+    agent.config.update(
+        docs_only_disable="0",
+        list_file_diff=["docs/usage.md"],
+        include_step_keys=frozenset({"test-a"}),
+    )
+    _generator(tmp_path).generate_images_only()
+    assert _uploads(agent) == [EARLY]
 
 
 def test_images_step_records_nothing_uploaded_when_its_upload_fails(agent, tmp_path):

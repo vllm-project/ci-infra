@@ -223,6 +223,9 @@ def base_record(global_config: Dict[str, Any], gate_mode: str) -> Dict[str, Any]
         "selector_amd_keys": None,
         "explain": None,
         "legacy_keys": None,
+        # Valid requests from `/ci run --include` and their prerequisites.
+        # NOAUTO can still defer them.
+        "included_keys": None,
         "scheduled_keys": None,
         "records": None,
         "seconds": None,
