@@ -76,9 +76,14 @@ def test_main_publishes_only_when_no_command_failed(status, publishes):
 
 
 @pytest.mark.parametrize("device", ["h100", "b200-k8s", "l4", "cpu"])
-def test_other_queues_and_the_off_switch_are_untouched(device, monkeypatch):
-    for step, env in ((_step(device), "on"), (_step(), "off")):
+def test_other_queues_off_switch_and_fnrec_builds_are_untouched(device, monkeypatch):
+    for step, env, fnrec in (
+        (_step(device), "on", ""),
+        (_step(), "off", ""),
+        (_step(), "on", "1"),
+    ):
         monkeypatch.setenv(jit_cache.JIT_CACHE_ENV_VAR, env)
+        monkeypatch.setenv("VLLM_CI_FNREC", fnrec)
         rendered = _render(step, "main", monkeypatch)
         assert not any(jit_cache.SCRIPT in c for c in rendered.commands)
         assert not any(jit_cache.HOST_DIR in v for v in _volumes(rendered))

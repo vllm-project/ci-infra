@@ -25,6 +25,7 @@ import zlib
 from typing import List
 
 from constants import DeviceType
+from recorder_switches import fnrec_enabled
 from step import Step
 
 JIT_CACHE_ENV_VAR = "VLLM_CI_JIT_CACHE"
@@ -42,6 +43,8 @@ def applies(step: Step) -> bool:
         and not step.no_plugin
         and not step.label.startswith(":docker:")
         and os.getenv(JIT_CACHE_ENV_VAR, "on") != "off"
+        # A warm cache skips tracing and compiler passes the recorder must see.
+        and not fnrec_enabled()
     )
 
 
