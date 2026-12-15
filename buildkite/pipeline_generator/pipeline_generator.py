@@ -4,7 +4,7 @@ import os
 import shutil
 import subprocess
 import time
-from typing import Dict, FrozenSet, List, NoReturn, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, NoReturn, Optional, Tuple
 
 import yaml
 
@@ -14,6 +14,7 @@ from amd import (
     AMD_NIGHTLY_SCRIPTS,
     AMD_ROCM_STACK_FILES,
     amd_nightly,
+    changed_step_keys_between,
     is_amd_device,
     is_amd_gpu_device,
     normalize_amd_depends_on,
@@ -44,7 +45,13 @@ from constants import AgentQueue, Platform
 from recorder_switches import fnrec_enabled
 import runtime_shard
 import selector_gate
-from global_config import PLATFORM_ENV_VAR, get_global_config, init_global_config
+from global_config import (
+    PLATFORM_ENV_VAR,
+    _matches_run_all_patterns,
+    get_global_config,
+    init_global_config,
+)
+import main_batch
 from step import Step, group_steps, read_steps_from_job_dir
 import unblock_jobs
 
@@ -117,11 +124,14 @@ class PipelineGenerator:
         whatever it does not upload, bootstrap uploads with its pipeline."""
         keys: FrozenSet[str] = frozenset()
         try:
-            if _skips_ci_as_docs_only(get_global_config()):
+            global_config = get_global_config()
+            if _skips_ci_as_empty_batch(global_config):
+                print("Main batch has no new commits: no images to build.")
+            elif _skips_ci_as_docs_only(global_config):
                 print("All changes are doc-only: no images to build.")
             else:
                 steps = []
-                for job_dir in get_global_config()["job_dirs"]:
+                for job_dir in global_config["job_dirs"]:
                     steps.extend(read_steps_from_job_dir(job_dir))
                 keys = upload_image_steps_early(
                     steps, os.path.dirname(self.output_file_path)
@@ -133,20 +143,59 @@ class PipelineGenerator:
 
     def generate(self):
         global_config = get_global_config()
+        output_dir_path = os.path.dirname(self.output_file_path) or "."
+        batch = global_config.get("main_batch")
+
+        # Skip if an hourly main batch has no new commits since the last batch.
+        if _skips_ci_as_empty_batch(global_config):
+            print(
+                f"Main batch has no new commits since {batch['base_commit'][:12]}, "
+                "skipping CI."
+            )
+            main_batch.annotate_empty_batch(batch)
+            with open(os.path.join(output_dir_path, ".docs_only"), "w") as f:
+                f.write("true")
+            return
 
         # Skip if changes are doc-only (unless RUN_ALL is set)
         if _skips_ci_as_docs_only(global_config):
             print("List file diff: ", global_config["list_file_diff"])
             print("All changes are doc-only, skipping CI.")
-            subprocess.run(
-                [
-                    "buildkite-agent",
-                    "annotate",
-                    ":memo: CI skipped — doc-only changes",
-                ],
-                check=True,
-            )
-            output_dir_path = os.path.dirname(self.output_file_path)
+            if batch:
+                attribution = main_batch.build_attribution(
+                    batch,
+                    pipeline=global_config["name"],
+                    scheduled_keys=[],
+                    selector_record=None,
+                    per_commit_legacy={},
+                    amd_keys=frozenset(),
+                )
+                main_batch.write_and_upload_attribution(attribution, output_dir_path)
+                main_batch.annotate_batch(
+                    attribution, github_repo=global_config["github_repo_name"]
+                )
+                if batch.get("should_advance_cursor") and os.getenv("BUILDKITE_JOB_ID"):
+                    cursor_group = BuildkiteGroupStep(
+                        group=main_batch.CURSOR_GROUP,
+                        steps=[main_batch.cursor_update_step(batch)],
+                    )
+                    with open(self.output_file_path, "w") as f:
+                        yaml.dump(
+                            {"steps": [cursor_group.dict(exclude_none=True)]},
+                            f,
+                            sort_keys=False,
+                            default_flow_style=False,
+                        )
+                    return
+            else:
+                subprocess.run(
+                    [
+                        "buildkite-agent",
+                        "annotate",
+                        ":memo: CI skipped — doc-only changes",
+                    ],
+                    check=True,
+                )
             with open(os.path.join(output_dir_path, ".docs_only"), "w") as f:
                 f.write("true")
             return
@@ -252,6 +301,35 @@ class PipelineGenerator:
             buildkite_group_steps
         )
 
+        if batch:
+            scheduled_step_keys = [
+                step.key
+                for group_step in buildkite_group_steps
+                for step in group_step.steps
+                if step.key
+            ]
+            per_commit_legacy = _per_commit_legacy_results(all_steps, global_config)
+            attribution = main_batch.build_attribution(
+                batch,
+                pipeline=global_config["name"],
+                scheduled_keys=scheduled_step_keys,
+                selector_record=record,
+                per_commit_legacy=per_commit_legacy,
+                amd_keys=selector_gate.amd_keys(all_steps),
+                dependencies_by_key=_dependencies_by_key(all_steps),
+            )
+            main_batch.write_and_upload_attribution(attribution, output_dir_path)
+            main_batch.annotate_batch(
+                attribution, github_repo=global_config["github_repo_name"]
+            )
+            if batch.get("should_advance_cursor"):
+                buildkite_group_steps.append(
+                    BuildkiteGroupStep(
+                        group=main_batch.CURSOR_GROUP,
+                        steps=[main_batch.cursor_update_step(batch)],
+                    )
+                )
+
         # A recording build ends by collecting every job's recordings.
         # Both recorders share one group, so they don't make two groups
         # with the same name.
@@ -319,6 +397,12 @@ class PipelineGenerator:
         return
 
 
+def _skips_ci_as_empty_batch(global_config: dict) -> bool:
+    """Whether an hourly main batch has no new commits since the last batch."""
+    batch = global_config.get("main_batch")
+    return bool(batch and batch.get("empty"))
+
+
 def _skips_ci_as_docs_only(global_config: dict) -> bool:
     """Whether the build runs nothing: a doc-only change, unless RUN_ALL, a
     list of steps or an AMD nightly asks for them."""
@@ -329,6 +413,113 @@ def _skips_ci_as_docs_only(global_config: dict) -> bool:
         and not amd_nightly(global_config)
         and is_docs_only_change(global_config["list_file_diff"])
     )
+
+
+def _dependencies_by_key(steps: List[Step]) -> Dict[str, List[str]]:
+    deps: Dict[str, List[str]] = {}
+    for step in steps:
+        key = step.key or _generate_step_key(step.label)
+        deps[key] = (
+            normalize_amd_depends_on(step.depends_on)
+            if is_amd_gpu_device(step.device)
+            else list(step.depends_on or [])
+        )
+        amd_mirror = (step.mirror or {}).get("amd")
+        if amd_mirror:
+            deps[f"amd-{key}"] = normalize_amd_depends_on(amd_mirror.get("depends_on"))
+    return deps
+
+
+def _commit_amd_deps(
+    step: Step,
+    step_key: str,
+    deps: List[str],
+    files: List[str],
+    parent: Optional[str],
+    sha: str,
+) -> List[str]:
+    if step.source_file_declared or step.source_file not in files:
+        return deps
+    redefined = changed_step_keys_between(step.source_file, parent, sha)
+    if redefined is None or step_key in redefined:
+        return deps
+    return [d for d in deps if d != step.source_file]
+
+
+def _per_commit_legacy_results(
+    steps: List[Step], global_config: dict
+) -> Dict[str, Dict[str, Any]]:
+    """Evaluate legacy file-dependency and run-all rules per commit in a batch,
+    so AMD steps and fallback/run-all builds still have per-PR attribution."""
+    batch = global_config.get("main_batch")
+    if not batch:
+        return {}
+    run_all_patterns = global_config.get("run_all_patterns")
+    run_all_exclude = global_config.get("run_all_exclude_patterns")
+    cuda_only_patterns = global_config.get("cuda_only_run_all_patterns")
+    amd_run_all_patterns = global_config.get("amd_run_all_patterns")
+    amd_run_all_exclude = global_config.get("amd_run_all_exclude_patterns")
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for commit in batch.get("commits") or []:
+        files = commit.get("changed_files") or []
+        c_run_all = _matches_run_all_patterns(files, run_all_patterns, run_all_exclude)
+        c_cuda_only = c_run_all and not _matches_run_all_patterns(
+            files,
+            run_all_patterns,
+            (run_all_exclude or []) + (cuda_only_patterns or []),
+        )
+        c_amd_run_all = _matches_run_all_patterns(
+            files, amd_run_all_patterns, amd_run_all_exclude
+        )
+        amd_reason: Optional[str] = None
+        if any(path in files for path in AMD_ROCM_STACK_FILES):
+            amd_reason = "ROCm stack file changed"
+        elif _source_file_dependencies_match(
+            AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES, files
+        ) or any(
+            path.startswith(dep)
+            for dep in AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES
+            for path in files
+        ):
+            amd_reason = "AMD native runtime script changed"
+        elif c_amd_run_all:
+            amd_reason = "amd_run_all_patterns matched"
+
+        direct_keys: List[str] = []
+        if files:
+            parent = commit.get("parent")
+            sha = commit["sha"]
+            for step in steps:
+                key = step.key or _generate_step_key(step.label)
+                deps = step.source_file_dependencies or []
+                if is_amd_device(step.device):
+                    deps = _commit_amd_deps(step, key, deps, files, parent, sha)
+                if not step.optional and _source_file_dependencies_match(deps, files):
+                    direct_keys.append(key)
+                amd = (step.mirror or {}).get("amd")
+                if amd:
+                    eff = _get_amd_mirror_effective_step(step, amd)
+                    eff_deps = _commit_amd_deps(
+                        eff,
+                        f"amd-{key}",
+                        eff.source_file_dependencies or [],
+                        files,
+                        parent,
+                        sha,
+                    )
+                    if not eff.optional and _source_file_dependencies_match(
+                        eff_deps, files
+                    ):
+                        direct_keys.append(f"amd-{key}")
+
+        results[commit["sha"]] = {
+            "run_all": c_run_all,
+            "cuda_only_run_all": c_cuda_only,
+            "amd_run_all_reason": amd_reason,
+            "direct_keys": direct_keys,
+        }
+    return results
 
 
 def _is_image_step(step: Step) -> bool:

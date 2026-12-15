@@ -189,6 +189,12 @@ The generator relies on several environment variables, typically provided by Bui
 * `VLLM_CI_KERNREC`: Set to "1" to load the kernel-launch recorder (`buildkite/ci_selector/recorders/kernrec`) into every CUDA process of every GPU step and upload its `.kernrec/**` output as job artifacts. Off by default; meant for nightly and post-merge builds that feed the test selector.
 * `VLLM_CI_KERNREC_AMD`: Set to "1" to do the same on AMD steps with the ROCm backend. Independent of `VLLM_CI_KERNREC`: either backend can be recorded alone.
 * `VLLM_CI_FNREC`: Set to "1" to load the Python function recorder (`buildkite/ci_selector/recorders/fnrec`) into every Python process of every step, writing to its own `.fnrec/<job-id>`. Off by default; independent of `VLLM_CI_KERNREC`, same audience.
+* `VLLM_CI_MAIN_BATCH`: Set to "1" on an hourly scheduled `main` build to batch all commits merged since the previous batched build into one run.
+    * Resolves the exclusive base commit from `VLLM_CI_MAIN_BATCH_BASE` (explicit override), else the S3 cursor at `s3://${VLLM_CI_MAIN_BATCH_BUCKET:-vllm-ci-selector}/<pipeline>/main-batch/latest.json`, else a lookback window (`VLLM_CI_MAIN_BATCH_WINDOW_MINUTES`, default 60, with a floor of `HEAD~1` on first run).
+    * Runs `ci-select batch` (loading `fnrec` and `kernrec` once) and legacy rules per commit across `base..HEAD`, schedules the union of selected tests once at `HEAD`, annotates the Buildkite build with the commits/PRs and per-step PR attribution, and uploads `.buildkite/batch_attribution.json`.
+    * Skips CI cleanly when no new commits merged since the last batch; for a docs-only batch, skips images/tests and only advances the S3 cursor via `record-main-batch-cursor` on `small_cpu_queue_postmerge` (monotonically forward-only, `concurrency: 1`).
+    * Caps per-commit selection at `VLLM_CI_MAIN_BATCH_MAX_COMMITS` (default 100); larger batches fail open to `run_all`.
+    * Inactive on PR builds, non-`main` branches, and full/nightly builds (`RUN_ALL=1`, `NIGHTLY=1`, `TORCH_NIGHTLY=1`, `AITER_NIGHTLY=1`, `ROCM_TOT=1`, `VLLM_CI_ONLY_STEP_KEYS`).
 * `VLLM_CI_ONLY_STEP_KEYS`: A non-empty JSON array of stable step keys. When
     set, the generator emits those steps and their transitive dependencies,
     ignoring normal source-file selection. Generated AMD mirror keys such as
