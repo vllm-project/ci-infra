@@ -189,6 +189,10 @@ def test_every_mirror_key_the_generator_reads_is_modelled():
     keys = mirror_override_keys(
         buildkite_step.convert_group_step_to_buildkite_step,
         buildkite_step._get_amd_mirror_effective_step,
+        # Reads amd["automatic_shard"] / amd["env"]; left out of the scan, an
+        # unmodelled mirror key causes preflight to force every sharded mirror.
+        buildkite_step._automatic_shard_on,
+        buildkite_step._runtime_shard_mode,
     )
     # Guard the guard: an upstream rename would empty the scan, and an empty
     # set is a subset of anything.
@@ -316,8 +320,8 @@ def test_our_replica_behaves_like_the_generators_own_rule():
     those substituted parts, which have their own guards. Its `is_amd_device`
     is not substituted: the replica imports it, since it also covers the
     amd_cpu image builds, which `family_of_device` counts as CPU. The branches we
-    deliberately do not model (AITER nightly, NOAUTO, only_step_keys, nightly)
-    are pinned off here rather than left to chance.
+    deliberately do not model (AITER and ROCm nightlies, NOAUTO, only_step_keys,
+    nightly) are pinned off here rather than left to chance.
 
     Still an exec of the generator's source rather than a direct call, because
     the substitutions are the point: calling `_step_should_run` itself would
@@ -350,6 +354,7 @@ def test_our_replica_behaves_like_the_generators_own_rule():
         "List": List,
         "Step": SimpleNamespace,
         "get_global_config": lambda: config,
+        "amd_nightly": lambda config: None,
         "AMD_ALWAYS_RUN_STEP_KEYS": AMD_ALWAYS_RUN_STEP_KEYS,
         "AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES": list(
             AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES

@@ -10,9 +10,13 @@ import yaml
 
 from amd import (
     AMD_ALWAYS_RUN_STEP_KEYS,
+    AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES,
+    AMD_NIGHTLY_SCRIPTS,
+    AMD_ROCM_STACK_FILES,
+    amd_nightly,
+    is_amd_device,
     is_amd_gpu_device,
     normalize_amd_depends_on,
-    rocm_build_layout,
     runs_in_aiter_nightly,
     runs_on,
 )
@@ -23,6 +27,7 @@ from buildkite_step import (
     BuildkiteGroupStep,
     _generate_step_key,
     _get_amd_mirror_effective_step,
+    _source_file_dependencies_match,
     _step_should_run,
     add_precommit_dependency,
     convert_group_step_to_buildkite_step,
@@ -47,8 +52,11 @@ import unblock_jobs
 EARLY_IMAGE_UPLOAD_ENV_VAR = "VLLM_CI_EARLY_IMAGE_UPLOAD"
 EARLY_IMAGE_PIPELINE_FILE = "pipeline-images.yaml"
 # The images that go up before the test selector answers: the CUDA image (the
-# selector's floor, so every non-docs build needs it) with its smoke test, and
-# the AMD image with the AMD base steps, which keep today's always-run rules.
+# selector's floor, so every non-docs build needs it) with its smoke test, plus
+# the AMD image and AMD base steps (AMD_ALWAYS_RUN_STEP_KEYS remain always-run
+# under both today's rules and VLLM_CI_SELECTOR_AMD=on; image-build-amd goes up
+# early too so selected AMD steps do not wait out the selector, though a build
+# with VLLM_CI_SELECTOR_AMD=on that selects no AMD GPU steps still builds it).
 # The other images (CPU, XPU, HPU, arm64, ...) go up with the pipeline, and
 # only when a selected step depends on them.
 EARLY_IMAGE_KEYS = (
@@ -162,18 +170,17 @@ class PipelineGenerator:
                 f.write("true")
             return
 
-        aiter_nightly = global_config["aiter_nightly"] == "1"
-        if aiter_nightly and platform == Platform.CUDA:
+        nightly_flag = amd_nightly(global_config)
+        if nightly_flag and platform == Platform.CUDA:
             # TORCH_NIGHTLY also sets the platform to cuda (global_config.py).
             _fail_generation(
-                "AITER_NIGHTLY runs only AMD jobs, so it cannot be combined with "
+                f"{nightly_flag} runs only AMD jobs, so it cannot be combined with "
                 f"{PLATFORM_ENV_VAR}=cuda or TORCH_NIGHTLY."
             )
-        if aiter_nightly and not rocm_build_layout():
-            # Without it the build would pass while testing the stock AITER.
+        script = AMD_NIGHTLY_SCRIPTS.get(nightly_flag or "")
+        if script and not os.path.exists(script):
             _fail_generation(
-                "AITER nightly needs vLLM's .buildkite/scripts/rocm/build.sh, "
-                "which installs the AITER nightly wheel; this checkout has none."
+                f"{nightly_flag} needs vLLM's {script}; this checkout has none."
             )
         if platform:
             reason = (
@@ -183,7 +190,7 @@ class PipelineGenerator:
             )
             _annotate_best_effort(f"Only {platform.value} jobs run: {reason}.")
 
-        if aiter_nightly:
+        if nightly_flag:
             nightly_keys = aiter_nightly_step_keys(steps)
             # A rerun (VLLM_CI_ONLY_STEP_KEYS) runs only the jobs it names.
             run_keys = global_config["only_step_keys"] or nightly_keys
@@ -222,8 +229,10 @@ class PipelineGenerator:
                 raise
             # The selector's keys, never the build's own: back to today's rules.
             record["applied"] = False
+            record["amd_applied"] = False
             record["fallback"] = f"generator rejected the selector's keys: {error}"
             global_config["selector_step_keys"] = None
+            global_config["selector_amd_applied"] = False
             scheduled = None
             steps, selected_step_keys = select_steps_and_dependencies(
                 steps, global_config["only_step_keys"], platform=platform
@@ -231,11 +240,14 @@ class PipelineGenerator:
         global_config["only_step_keys"] = selected_step_keys
         if record is not None:
             if scheduled is not None:
-                # The selector's choice plus the AMD steps today's rules run.
-                amd = selector_gate.amd_keys(steps)
-                record["scheduled_keys"] = sorted(
-                    set(scheduled) | (set(record["legacy_keys"]) & amd)
-                )
+                if record.get("amd_applied"):
+                    record["scheduled_keys"] = sorted(scheduled)
+                else:
+                    # The selector's choice plus the AMD steps today's rules run.
+                    amd = selector_gate.amd_keys(steps)
+                    record["scheduled_keys"] = sorted(
+                        set(scheduled) | (set(record["legacy_keys"]) & amd)
+                    )
             else:
                 record["scheduled_keys"] = record["legacy_keys"]
             if included:
@@ -329,13 +341,13 @@ class PipelineGenerator:
 
 def _skips_ci_as_docs_only(global_config: dict) -> bool:
     """Whether the build runs nothing: a doc-only change, unless RUN_ALL, a
-    list of steps or the AITER nightly asks for them."""
+    list of steps or an AMD nightly asks for them."""
     return (
         global_config["docs_only_disable"] == "0"
         and not global_config["run_all"]
         and global_config["only_step_keys"] is None
         and not global_config.get("include_step_keys")
-        and global_config["aiter_nightly"] != "1"
+        and not amd_nightly(global_config)
         and is_docs_only_change(global_config["list_file_diff"])
     )
 
@@ -454,7 +466,7 @@ def upload_image_steps_early(steps: List[Step], output_dir: str) -> FrozenSet[st
         or not os.getenv("BUILDKITE_JOB_ID")
         or global_config["only_step_keys"] is not None
         # Its run keys leave out the CUDA image; the images step never learns them.
-        or global_config["aiter_nightly"] == "1"
+        or amd_nightly(global_config)
     ):
         return frozenset()
     early = [copy.deepcopy(step) for step in steps if _is_image_step(step)]
@@ -579,6 +591,27 @@ def _legacy_keys(steps: List[Step], diff: List[str]) -> List[str]:
 RUN_ALL_DECLINE = "selector declined: run-all:"
 
 
+def _amd_fail_open_reason(global_config: dict) -> Optional[str]:
+    """Why AMD steps keep today's fail-open rules even when
+    VLLM_CI_SELECTOR_AMD=on, while CUDA steps stay selected."""
+    if global_config.get("platform") == Platform.CUDA:
+        return "CUDA-only build"
+    diff = global_config.get("list_file_diff") or []
+    if any(path in diff for path in AMD_ROCM_STACK_FILES):
+        return "ROCm stack file changed (runs every AMD step, optional included)"
+    if _source_file_dependencies_match(
+        AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES, diff
+    ) or any(
+        path.startswith(dep)
+        for dep in AMD_NATIVE_RUNTIME_SOURCE_DEPENDENCIES
+        for path in diff
+    ):
+        return "AMD native runtime script changed (runs every native AMD GPU step)"
+    if global_config.get("amd_run_all"):
+        return "amd_run_all_patterns matched (runs every non-optional AMD step)"
+    return None
+
+
 def _selector_decision(steps: List[Step]) -> Optional[dict]:
     """Ask the test selector for this build's steps (selector_gate.py).
 
@@ -586,14 +619,17 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
     through `selector_step_keys`, which `generate` expands with each step's
     prerequisites. Unlike `only_step_keys` it removes no step from the
     pipeline: the ones it leaves out are deferred into "Run more jobs".
-    AMD steps, native and mirrored, are not the selector's: they keep the
-    source_file_dependencies rules.
+    AMD steps, native and mirrored, follow `VLLM_CI_SELECTOR_AMD`: in the
+    default "shadow" mode (or "off", or when an AMD fail-open guardrail fires)
+    they keep the source_file_dependencies rules; in "on" mode the selector
+    chooses them too.
     Returns the decision record, or None when the gate is off. Never raises:
     a broken gate leaves today's rules in place.
     """
     gate = selector_gate.mode()
     if not gate:
         return None
+    amd_gate = selector_gate.amd_mode()
     global_config = get_global_config()
     try:
         for step in steps:
@@ -604,18 +640,40 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
         record = selector_gate.decide(global_config, legacy)
         keys = record["selector_keys"]
         declined = record.get("fallback") or ""
+        platform = global_config.get("platform")
+        amd = selector_gate.amd_keys(steps)
+        amd_fail_open = (
+            _amd_fail_open_reason(global_config) if amd_gate == "on" else None
+        )
+        apply_amd = gate == "on" and amd_gate == "on" and amd_fail_open is None
+        if amd_fail_open is not None:
+            record["amd_fallback"] = amd_fail_open
         if not keys and declined.startswith(RUN_ALL_DECLINE) and gate == "on":
             # The selector's own fail-open: it cannot narrow this diff, so
             # every step runs, as a run_all_patterns match would. Falling back
             # to today's rules instead ran only what the hand-written lists
             # name: vllm/ci #96609 ran 145 of ~360 steps on an unclaimed file.
-            # Optional steps stay optional and AMD keeps today's rules, as on
-            # any run-all PR build.
-            keys = sorted(
-                selector_gate.known_keys(steps)
-                - selector_gate.amd_keys(steps)
-                - selector_gate.optional_keys(steps)
-            )
+            # Optional steps stay optional; AMD joins when VLLM_CI_SELECTOR_AMD
+            # is on (unless an AMD fail-open guardrail kept AMD on today's
+            # rules, e.g. ROCm stack files which also run optional AMD steps).
+            non_optional = selector_gate.known_keys(
+                steps
+            ) - selector_gate.optional_keys(steps)
+            if apply_amd:
+                keys = sorted(
+                    non_optional & amd if platform == Platform.AMD else non_optional
+                )
+                record["selector_amd_keys"] = sorted(set(keys) & amd)
+                record["selector_amd_left_to_todays_rules"] = []
+                record["amd_applied"] = True
+                global_config["selector_amd_applied"] = True
+            elif platform == Platform.AMD:
+                record["fallback"] = amd_fail_open or declined
+                global_config["selector_amd_applied"] = False
+                return record
+            else:
+                keys = sorted(non_optional - amd)
+                global_config["selector_amd_applied"] = False
             record["selector_run_all"] = declined[len(RUN_ALL_DECLINE) :].strip()
             record["selector_keys"] = keys
             record["fallback"] = None
@@ -635,23 +693,34 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
             optional = selector_gate.optional_keys(steps) - changed
             record["selector_optional_dropped"] = sorted(set(keys) & optional)
             keys = sorted((set(keys) | changed) - optional)
-            # AMD steps keep today's rules; the selector decides the rest.
-            amd = selector_gate.amd_keys(steps)
-            record["selector_amd_left_to_todays_rules"] = sorted(set(keys) & amd)
-            keys = sorted(set(keys) - amd)
-            record["selector_keys"] = keys
+            amd_selected = sorted(set(keys) & amd)
+            record["selector_amd_keys"] = amd_selected
             unknown = sorted(set(keys) - selector_gate.known_keys(steps))
+            if apply_amd:
+                record["selector_amd_left_to_todays_rules"] = []
+                if platform == Platform.AMD:
+                    keys = amd_selected
+            else:
+                # AMD steps keep today's rules; the selector decides the rest.
+                record["selector_amd_left_to_todays_rules"] = amd_selected
+                keys = sorted(set(keys) - amd)
+            record["selector_keys"] = keys
             if unknown:
                 record["fallback"] = "selector named unknown step key(s): " + ", ".join(
                     unknown[:20]
                 )
+            elif platform == Platform.AMD and not apply_amd:
+                record["fallback"] = amd_fail_open or "AMD selection is not on"
             elif gate == "on":
                 global_config["selector_step_keys"] = frozenset(keys)
+                global_config["selector_amd_applied"] = apply_amd
                 record["applied"] = True
+                record["amd_applied"] = apply_amd
         return record
     except Exception as error:  # noqa: BLE001 - the gate never breaks a build
         print(f"ci-selector gate failed, keeping today's rules: {error}")
         global_config["selector_step_keys"] = None
+        global_config["selector_amd_applied"] = False
         record = selector_gate.base_record(global_config, gate)
         record["fallback"] = f"gate error: {type(error).__name__}: {error}"[:2000]
         return record
@@ -734,19 +803,21 @@ def select_steps_and_dependencies(
 
 
 def aiter_nightly_step_keys(steps: List[Step]) -> FrozenSet[str]:
-    """The steps the AITER nightly runs: the AMD build steps and the AMD GPU
-    jobs on gfx942/gfx950."""
+    """The steps an AMD nightly runs: the AMD build steps and the AMD GPU jobs,
+    in the AITER nightly only on gfx942/gfx950."""
+    tot = get_global_config()["rocm_tot"] == "1"
+    runs_in = is_amd_device if tot else runs_in_aiter_nightly
     nightly_keys = set()
     for step in steps:
         key = step.key or _generate_step_key(step.label)
-        if runs_in_aiter_nightly(step.device):
+        if runs_in(step.device):
             nightly_keys.add(key)
         # An AMD GPU job is not mirrored; mirrors come from other steps.
         amd_mirror = (step.mirror or {}).get("amd")
         if (
             amd_mirror
             and not is_amd_gpu_device(step.device)
-            and runs_in_aiter_nightly(amd_mirror.get("device"))
+            and runs_in(amd_mirror.get("device"))
         ):
             nightly_keys.add(f"amd-{key}")
     return frozenset(nightly_keys)
@@ -761,8 +832,8 @@ def check_runs_in_aiter_nightly(
     non_nightly_keys = needed_keys - nightly_keys
     if non_nightly_keys:
         raise ValueError(
-            "AITER nightly runs only the AMD build steps and AMD GPU jobs on "
-            "gfx942/gfx950, but needs: " + ", ".join(sorted(non_nightly_keys))
+            "The AMD nightly runs only the AMD build steps and its AMD GPU jobs, "
+            "but needs: " + ", ".join(sorted(non_nightly_keys))
         )
 
 

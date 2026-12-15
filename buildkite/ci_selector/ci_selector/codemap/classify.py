@@ -197,12 +197,18 @@ def _diff_context(
     return DiffContext(base=base, head=head, status=status, renames=renames)
 
 
+# The frontend gate set to 0, as a shell assignment or as step env (which the
+# key index renders as KEY=value).
+_PYTHON_FRONTEND_PIN = re.compile(r"VLLM_USE_RUST_FRONTEND=([\"']?)0\1(?!\w)")
+
+
 def _classify_rust(state: RepoState, path: str) -> Claim:
     """rust/ routes by which shipped artifact the file's crate feeds.
 
     Three legs replace the docker-image widening, which this rule opts out of
     because that widening borrows whole-context images and balloons the answer.
-    The legs are steps opting into the binary via the gate env vars; steps
+    The legs are steps opting into the binary via the gate env vars, where
+    VLLM_USE_RUST_FRONTEND=0 pins the Python frontend and does not count; steps
     naming a workspace path in their own commands or scripts; steps on images
     that COPY the file in by name; and, for files reaching the PyO3 cdylib,
     the bridge file's whole claim, since that parser is imported with no env
@@ -213,10 +219,16 @@ def _classify_rust(state: RepoState, path: str) -> Claim:
     bucket = ws.bucket_of(path) or "root"
     # What the step runs and sets, never a test's literals: vllm#58885 sent a
     # rust change to an env-var listing test and a Dockerfile metadata test.
-    gate_steps = state.keys.steps_running(
-        {*RUST_GATE_ENV_VARS, "rust/", *RUST_TOOLCHAIN_FILES}
-    )
-    gate_steps &= state.auto_step_ids
+    needles = {*RUST_GATE_ENV_VARS, "rust/", *RUST_TOOLCHAIN_FILES}
+    gate_steps = state.keys.steps_running(needles) & state.auto_step_ids
+    # The Python frontend's e2e steps name the gate only to pin it off.
+    gate_steps = {
+        sid
+        for sid in gate_steps
+        if any(
+            n in _PYTHON_FRONTEND_PIN.sub("", state.keys.commands[sid]) for n in needles
+        )
+    }
     image_steps: set[str] = set()
     for df in state.artifacts.explicit_images_of(path):
         if hardware.family_of_path(df):

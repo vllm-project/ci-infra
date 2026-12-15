@@ -45,17 +45,20 @@ to skip dropping entirely.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .coverage import freshness
-from .coverage.phase import DEFAULT_MODE, PhaseMode, mode_from_env
 from .coverage.kernels import KernelEvidence
+from .coverage.phase import DEFAULT_MODE, PhaseMode, mode_from_env
 from .coverage.rules import RowKeys, newest_commit, read_pr, unknown_names
 from .coverage.source import fetch_kernel_records, fetch_table
 from .coverage.table import Table
+
+logger = logging.getLogger(__name__)
 
 #: Set to re-enable the freshness gate, which is off by default. Governs both
 #: records: for the kernel record it means a csrc file whose source moved
@@ -109,6 +112,9 @@ class Decision:
     dropped_by_kernels: set[str] = field(default_factory=set)
     executes_by_kernels: set[str] = field(default_factory=set)
     kernel_note: str = ""
+    # Partial failures when one backend's kernel record failed while another
+    # succeeded (e.g. ROCm corrupt while CUDA narrowed cleanly).
+    kernel_warnings: list[str] = field(default_factory=list)
     # Which table and map answered, and whether they match.
     kernel_pair: str = ""
     kernel_reasons: dict = field(default_factory=dict)
@@ -161,7 +167,22 @@ def decide(
     # Fetched before the Python record, which defers the csrc files this one
     # answers for. Applied after it, as before.
     kernels = kernels if kernels is not None else fetch_kernel_records()
-    pairs = [kernels] if isinstance(kernels, KernelEvidence) else kernels
+    pairs = [kernels] if isinstance(kernels, KernelEvidence) else list(kernels)
+    available: list[KernelEvidence] = []
+    unavailable_notes: list[str] = []
+    for pair in pairs:
+        try:
+            unavail = pair.unavailable
+        except Exception as exc:  # noqa: BLE001 - isolate each backend
+            unavailable_notes.append(
+                f"{_pair_label(pair)} kernel record unusable "
+                f"({type(exc).__name__}: {exc})"
+            )
+            continue
+        if unavail:
+            unavailable_notes.append(unavail)
+        else:
+            available.append(pair)
     if not table.available:
         out.coverage_note = table.unavailable
     else:
@@ -180,7 +201,7 @@ def decide(
                 head,
                 mode,
                 state,
-                deferred=_deferred_to_kernels(pairs, selection),
+                deferred=_deferred_to_kernels(available, selection),
             )
         except Exception as exc:  # noqa: BLE001 - see the module docstring
             # Broad on purpose. A narrower handler would have to decide what
@@ -194,17 +215,12 @@ def decide(
             out.cleared_by_coverage.clear()
             out.coverage_note = f"coverage unusable ({type(exc).__name__}: {exc})"
 
-    available = [pair for pair in pairs if not pair.unavailable]
     if not available:
-        out.kernel_note = (
-            "; ".join(pair.unavailable for pair in pairs)
-            or "no kernel records configured"
-        )
+        out.kernel_note = "; ".join(unavailable_notes) or "no kernel records configured"
     else:
-        out.kernel_pair = "; ".join(pair.describe() for pair in available)
         try:
-            _apply_kernel_record(
-                out, available, selection, state, repo, base, head, kernel_mode
+            changed, kernel_selection, protected = _prepare_kernel_context(
+                out, selection, state, repo, base, head
             )
         except Exception as exc:  # noqa: BLE001 - same reasoning as above
             out.steps = (
@@ -214,6 +230,70 @@ def decide(
             out.dropped_by_kernels.clear()
             out.executes_by_kernels.clear()
             out.kernel_note = f"kernel record unusable ({type(exc).__name__}: {exc})"
+        else:
+            used_descriptions: list[str] = []
+            pair_errors: list[str] = []
+            added: set[str] = set()
+            dropped: set[str] = set()
+            executes: set[str] = set()
+            held_by_record: set[str] = set()
+            reasons: Counter = Counter()
+            files: dict[str, list[str]] = {}
+            for pair in available:
+                # Each kernel record (CUDA, ROCm) runs in its own try/except so
+                # a corrupt or failing ROCm record only drops ROCm narrowing
+                # and leaves CUDA csrc/ narrowing intact.
+                try:
+                    desc = pair.describe()
+                    reading, pair_held = _read_kernel_pair(
+                        pair,
+                        kernel_selection,
+                        changed,
+                        protected,
+                        out,
+                        state,
+                        repo,
+                        base,
+                        head,
+                        kernel_mode,
+                    )
+                    backend = pair.symbol_map.backend
+                except Exception as exc:  # noqa: BLE001 - isolate per backend
+                    msg = (
+                        f"{_pair_label(pair)} kernel record unusable "
+                        f"({type(exc).__name__}: {exc})"
+                    )
+                    logger.warning("%s", msg)
+                    pair_errors.append(msg)
+                    continue
+                used_descriptions.append(desc)
+                added.update(reading.added)
+                dropped.update(reading.dropped)
+                executes.update(reading.executes)
+                held_by_record.update(pair_held)
+                reasons.update(reading.reasons)
+                for path, note in reading.files.items():
+                    files.setdefault(path, []).append(f"{backend}: {note}")
+            if not used_descriptions:
+                out.steps = (
+                    set(out.from_map) | out.added_by_coverage
+                ) - out.dropped_by_coverage
+                out.added_by_kernels.clear()
+                out.dropped_by_kernels.clear()
+                out.executes_by_kernels.clear()
+                out.kernel_note = "; ".join(pair_errors)
+            else:
+                out.kernel_pair = "; ".join(used_descriptions)
+                out.kernel_warnings = pair_errors
+                out.kernel_reasons = dict(reasons)
+                out.kernel_files = {
+                    path: "; ".join(notes) for path, notes in files.items()
+                }
+                out.added_by_kernels = added
+                out.dropped_by_kernels = dropped - added - held_by_record
+                out.executes_by_kernels = executes
+                out.steps |= out.added_by_kernels
+                out.steps -= out.dropped_by_kernels
 
     if not table.available:
         out.library_note = table.unavailable
@@ -485,6 +565,83 @@ def _append_op_proxies(
         )
 
 
+def _pair_label(pair) -> str:
+    try:
+        backend = pair.symbol_map.backend
+        if isinstance(backend, str) and backend:
+            return backend
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not read kernel pair backend label: %s", exc)
+    return "unknown"
+
+
+def _prepare_kernel_context(
+    out: Decision,
+    selection,
+    state,
+    repo: Path,
+    base: str,
+    head: str | None,
+) -> tuple[list[str], object, frozenset[str]]:
+    """Shared context for reading kernel records over one PR."""
+    from .gitdiff import changed_paths, diff_files
+
+    if not getattr(state, "pipelines", None):
+        raise RuntimeError("no pipeline state to resolve step keys against")
+    changed = changed_paths(diff_files(repo, base, head))
+    selection, sources = _as_cmake_sources(selection)
+    changed += sorted(sources - set(changed))
+    protected = _protected_from_kernel_drops(out) | _held_by_cmake(selection)
+    return changed, selection, protected
+
+
+def _read_kernel_pair(
+    pair: KernelEvidence,
+    selection,
+    changed: list[str],
+    protected: frozenset[str],
+    out: Decision,
+    state,
+    repo: Path,
+    base: str,
+    head: str | None,
+    attribution_mode: str = "kernel",
+) -> tuple[object, set[str]]:
+    """Apply one backend's kernel record (CUDA or ROCm) and return its reading
+    plus the steps its rows actively held."""
+    from .codemap.classify import csrc_held_steps
+    from .coverage import kernels as kernel_rules
+
+    keys = RowKeys.resolve_from_pipelines(set(pair.table._rows), state.pipelines)
+    stale: frozenset[str] = frozenset()
+    if os.environ.get(FRESHNESS_ENV):
+        stale = _csrc_moved_since(repo, pair.symbol_map.commit, base, changed)
+    reading = kernel_rules.read_pr(
+        pair,
+        selection,
+        changed,
+        keys,
+        held=lambda path: csrc_held_steps(state, path),
+        stale=stale,
+        allow_drops=pair.matched or bool(os.environ.get(KERNEL_UNMATCHED_ENV)),
+        protected=protected,
+        python_cleared=frozenset(out.cleared_by_coverage),
+        attribute=_kernel_attribution(repo, base, head, attribution_mode),
+        declarations=_declaration_attribution(
+            repo, base, head, pair.symbol_map, attribution_mode
+        ),
+    )
+    # A second pair can veto a drop only for steps it actually recorded.
+    # Missing rows in the other backend say nothing about this step.
+    held_by_record = {
+        step
+        for step in reading.kept
+        if (row := pair.table.row(keys.key_for(step))) is not None
+        and row.backend in {pair.symbol_map.backend, "unknown"}
+    }
+    return reading, held_by_record
+
+
 def _apply_kernel_record(
     out: Decision,
     kernels: list[KernelEvidence],
@@ -502,16 +659,9 @@ def _apply_kernel_record(
     steps from the base. Raises rather than guessing when there is no state
     to spell them with; `decide` turns that into a note.
     """
-    from .codemap.classify import csrc_held_steps
-    from .coverage import kernels as kernel_rules
-    from .gitdiff import changed_paths, diff_files
-
-    if not getattr(state, "pipelines", None):
-        raise RuntimeError("no pipeline state to resolve step keys against")
-    changed = changed_paths(diff_files(repo, base, head))
-    selection, sources = _as_cmake_sources(selection)
-    changed += sorted(sources - set(changed))
-    protected = _protected_from_kernel_drops(out) | _held_by_cmake(selection)
+    changed, selection, protected = _prepare_kernel_context(
+        out, selection, state, repo, base, head
+    )
     added: set[str] = set()
     dropped: set[str] = set()
     executes: set[str] = set()
@@ -519,36 +669,22 @@ def _apply_kernel_record(
     reasons = Counter()
     files: dict[str, list[str]] = {}
     for pair in kernels:
-        keys = RowKeys.resolve_from_pipelines(set(pair.table._rows), state.pipelines)
-        stale: frozenset[str] = frozenset()
-        if os.environ.get(FRESHNESS_ENV):
-            stale = _csrc_moved_since(repo, pair.symbol_map.commit, base, changed)
-        reading = kernel_rules.read_pr(
+        reading, pair_held = _read_kernel_pair(
             pair,
             selection,
             changed,
-            keys,
-            held=lambda path: csrc_held_steps(state, path),
-            stale=stale,
-            allow_drops=pair.matched or bool(os.environ.get(KERNEL_UNMATCHED_ENV)),
-            protected=protected,
-            python_cleared=frozenset(out.cleared_by_coverage),
-            attribute=_kernel_attribution(repo, base, head, attribution_mode),
-            declarations=_declaration_attribution(
-                repo, base, head, pair.symbol_map, attribution_mode
-            ),
+            protected,
+            out,
+            state,
+            repo,
+            base,
+            head,
+            attribution_mode,
         )
         added.update(reading.added)
         dropped.update(reading.dropped)
         executes.update(reading.executes)
-        # A second pair can veto a drop only for steps it actually recorded.
-        # Missing rows in the other backend say nothing about this step.
-        held_by_record.update(
-            step
-            for step in reading.kept
-            if (row := pair.table.row(keys.key_for(step))) is not None
-            and row.backend in {pair.symbol_map.backend, "unknown"}
-        )
+        held_by_record.update(pair_held)
         reasons.update(reading.reasons)
         for path, note in reading.files.items():
             files.setdefault(path, []).append(f"{pair.symbol_map.backend}: {note}")
@@ -637,12 +773,38 @@ def _apply_library_record(
 def _deferred_to_kernels(pairs: list[KernelEvidence], selection) -> frozenset[str]:
     """Changed csrc files the kernel record will answer for: the ones a usable
     pair's map compiled. Empty when no pair is usable, so nothing waits on it."""
-    maps = [pair.symbol_map for pair in pairs if not pair.unavailable]
-    return frozenset(
-        p
-        for p in selection.selected_by_file
-        if p.startswith("csrc/") and any(sm.knows(p) for sm in maps)
-    )
+    maps = []
+    for pair in pairs:
+        try:
+            if not pair.unavailable:
+                maps.append((_pair_label(pair), pair.symbol_map))
+        except Exception as exc:  # noqa: BLE001 - isolate each backend
+            logger.warning(
+                "skipping %s kernel symbol map during csrc deferral: %s: %s",
+                _pair_label(pair),
+                type(exc).__name__,
+                exc,
+            )
+            continue
+    deferred = set()
+    for p in selection.selected_by_file:
+        if not p.startswith("csrc/"):
+            continue
+        for label, sm in maps:
+            try:
+                if sm.knows(p):
+                    deferred.add(p)
+                    break
+            except Exception as exc:  # noqa: BLE001 - isolate each backend
+                logger.warning(
+                    "skipping %s kernel symbol map lookup for %s: %s: %s",
+                    label,
+                    p,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
+    return frozenset(deferred)
 
 
 def _protected_from_kernel_drops(out: Decision) -> frozenset[str]:

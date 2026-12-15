@@ -1,7 +1,9 @@
 import copy
-from step import Step
+
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
+from plugin.hf_token import get_hf_readonly_token_env
+from step import Step
 
 HF_HOME = "/root/.cache/huggingface"
 
@@ -48,10 +50,27 @@ nebius_h200_plugin_template = {
 h100_plugin_template = {
     "kubernetes": {
         "podSpec": {
+            "runtimeClassName": "nvidia",
+            "hostNetwork": False,
+            "automountServiceAccountToken": False,
+            "serviceAccountName": "h100-job",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "nodeSelector": {"vllm.ai/ci-pool": "h100-isolated"},
+            "dnsPolicy": "ClusterFirst",
+            "imagePullSecrets": [
+                {"name": "k8s-ecr-login-renew-docker-secret"},
+            ],
             "containers": [
                 {
                     "image": "",
                     "resources": {"limits": {"nvidia.com/gpu": ""}},
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
                     "volumeMounts": [
                         {"name": "devshm", "mountPath": "/dev/shm"},
                         {"name": "hf-cache", "mountPath": HF_HOME},
@@ -60,15 +79,7 @@ h100_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": HF_HOME},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -76,8 +87,12 @@ h100_plugin_template = {
             "volumes": [
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
+                    # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+                    # (~50-100 GiB free after container images), so disk-backed emptyDir
+                    # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+                    # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
                     "name": "hf-cache",
-                    "hostPath": {"path": "/mnt/hf-cache", "type": "DirectoryOrCreate"},
+                    "emptyDir": {"medium": "Memory"},
                 },
             ],
         }
@@ -125,12 +140,17 @@ a100_plugin_template = {
     }
 }
 
+# B200 admission requires isolated per-job storage; never remount host caches.
 b200_plugin_template = {
     "kubernetes": {
         "podSpec": {
             "runtimeClassName": "nvidia",
-            "hostNetwork": True,
-            "dnsPolicy": "ClusterFirstWithHostNet",
+            "hostNetwork": False,
+            "automountServiceAccountToken": False,
+            "serviceAccountName": "b200-job",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
+            "nodeSelector": {"vllm.ai/ci-pool": "b200-isolated"},
+            "dnsPolicy": "ClusterFirst",
             "imagePullSecrets": [
                 {"name": "k8s-ecr-login-renew-docker-secret"},
             ],
@@ -139,7 +159,9 @@ b200_plugin_template = {
                     "image": "",
                     "resources": {"limits": {"nvidia.com/gpu": ""}},
                     "securityContext": {
+                        "allowPrivilegeEscalation": False,
                         "capabilities": {
+                            "drop": ["ALL"],
                             "add": ["IPC_LOCK", "SYS_RESOURCE"],
                         },
                     },
@@ -151,16 +173,16 @@ b200_plugin_template = {
                     "env": [
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
+                        # Isolated B200 pods run with hostNetwork=False, so the
+                        # host-netns RoCEv2 Ethernet NIC (mlx5_12) has no valid
+                        # GID in the pod netns and breaks NCCL GIN / UCX. Pin
+                        # both transports to the node-local full-PKey IB HCA
+                        # (mlx5_0) so single-node DeepEP v2 and NIXL work
+                        # without host networking.
+                        {"name": "NCCL_IB_HCA", "value": "=mlx5_0"},
+                        {"name": "UCX_NET_DEVICES", "value": "mlx5_0:1,eth0,lo"},
                         {"name": "HF_HOME", "value": "/raid/hf_cache"},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -169,11 +191,11 @@ b200_plugin_template = {
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
                     "name": "raid",
-                    "hostPath": {"path": "/raid", "type": "DirectoryOrCreate"},
+                    "emptyDir": {},
                 },
                 {
                     "name": "shared",
-                    "hostPath": {"path": "/mnt/shared", "type": "DirectoryOrCreate"},
+                    "emptyDir": {},
                 },
             ],
         }
@@ -236,22 +258,18 @@ l4_plugin_template = {
     "kubernetes": {
         "metadata": {
             "annotations": {
-                # never let the autoscaler evict a running CI job
+                # Never let the autoscaler evict a running CI job.
                 "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
-                "karpenter.sh/do-not-disrupt": "true",  # future-proof
-            },
+                "karpenter.sh/do-not-disrupt": "true",
+            }
         },
         "podSpec": {
             "priorityClassName": "ci",
-            "serviceAccountName": "buildkite-gpu-jobs",
+            "serviceAccountName": "l4-job",
             "tolerations": [
-                {
-                    "key": "nvidia.com/gpu",
-                    "operator": "Exists",
-                    "effect": "NoSchedule",
-                }
+                {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
             ],
-            "nodeSelector": {"vllm.ci/gpu-pool": "l4x4"},
+            "nodeSelector": {"vllm.ai/ci-pool": "l4-isolated"},
             "containers": [
                 {
                     "image": "",
@@ -268,35 +286,25 @@ l4_plugin_template = {
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/fsx/hf_cache"},
                         {"name": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
-                        {
-                            "name": "HF_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "hf-token-secret",
-                                    "key": "token",
-                                }
-                            },
-                        },
-                        {
-                            "name": "BUILDKITE_ANALYTICS_TOKEN",
-                            "valueFrom": {
-                                "secretKeyRef": {
-                                    "name": "buildkite-analytics-token",
-                                    "key": "token",
-                                    "optional": True,
-                                }
-                            },
-                        },
+                        get_hf_readonly_token_env(),
                     ],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {
+                            "drop": ["ALL"],
+                            "add": ["IPC_LOCK", "SYS_RESOURCE"],
+                        },
+                    },
                 }
             ],
             "volumes": [
                 {"name": "devshm", "emptyDir": {"medium": "Memory", "sizeLimit": ""}},
-                {
-                    "name": "hf-cache",
-                    "hostPath": {"path": "/fsx/hf_cache", "type": "DirectoryOrCreate"},
-                },
+                {"name": "hf-cache", "emptyDir": {}},
             ],
+            "automountServiceAccountToken": False,
+            "hostNetwork": False,
+            "dnsPolicy": "ClusterFirst",
+            "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
         },
     }
 }
@@ -367,6 +375,57 @@ intel_gpu_k8s_plugin_template = {
 }
 
 
+# GPU-sharing pilot: B200 step key -> HAMi GPU memory quota in MiB. These steps
+# run as a share of one card on the HAMi node (labelled gpu=on, tainted
+# nvidia.com/gpu=hami) instead of taking a whole card. A vLLM engine wants 92%
+# of the memory it sees free at start, so for steps that start engines the
+# quota must be at least 12.5x what earlier tests in the same process still
+# hold (v1-attention measured 1.7 GiB, kernels-root-misc 4.5 GiB).
+# shortcut: a hand list for one node; move the quota into the step config if
+# the pilot is extended.
+HAMI_GPUMEM_MIB = {
+    "v1-attention-b200": 32768,
+    "kernels-root-misc-test-b200": 73728,
+    "kimi-k3-unit-tests-b200": 6144,
+    "kernels-mhc-test-b200": 4096,
+    "kernels-b200": 90000,
+    "deepseek-v4-kernel-test-b200": 8192,
+    "kernels-minimax-m3-attention-b200": 8192,
+    "fusion-and-compile-unit-tests-2xb200": 8192,
+    "kernels-fusedmoe-layer-test-2-b200s": 24576,
+    "fusion-e2e-tp2-b200": 90000,
+    "preload-mooncake-store-2xb200": 65536,
+    "nemotron-shortcut-unit-tests-b200": 90000,
+}
+
+# Steps whose quota was staged on more than one GPU, with that GPU count. Every
+# other listed step was staged on one. A step whose GPU count changes keeps
+# whole cards until it is staged again.
+HAMI_GPUS = {
+    "kernels-fusedmoe-layer-test-2-b200s": 2,
+    "fusion-e2e-tp2-b200": 2,
+    "preload-mooncake-store-2xb200": 2,
+    "nemotron-shortcut-unit-tests-b200": 2,
+}
+
+
+def uses_b200_hami(step: Step) -> bool:
+    """Whether `step` runs as a HAMi GPU share on the B200 sharing pool.
+
+    Args:
+        step: Pipeline step definition.
+
+    Returns:
+        True when `step` targets `b200-k8s`, is listed in `HAMI_GPUMEM_MIB`,
+        and requests the exact GPU count its quota was staged at.
+    """
+    return (
+        step.device == DeviceType.B200_K8S
+        and step.key in HAMI_GPUMEM_MIB
+        and (step.num_devices or 1) == HAMI_GPUS.get(step.key, 1)
+    )
+
+
 def get_k8s_plugin(step: Step, image: str):
     if step.device == DeviceType.INTEL_GPU_K8S:
         num_gpus = step.num_devices or 1
@@ -409,6 +468,28 @@ def get_k8s_plugin(step: Step, image: str):
     plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"][
         "nvidia.com/gpu"
     ] = step.num_devices or 1
+
+    if uses_b200_hami(step):
+        # HAMi's webhook only handles Pods carrying this label.
+        metadata = plugin["kubernetes"].setdefault("metadata", {})
+        metadata.setdefault("labels", {})["vllm.ci/gpu-sharing"] = "hami"
+        pod_spec = plugin["kubernetes"]["podSpec"]
+        pod_spec.setdefault("nodeSelector", {})["gpu"] = "on"
+        # The GPU Operator and HAMi daemonsets already tolerate this taint key.
+        pod_spec.setdefault("tolerations", []).append(
+            {
+                "key": "nvidia.com/gpu",
+                "operator": "Equal",
+                "value": "hami",
+                "effect": "NoSchedule",
+            }
+        )
+        quota_mib = HAMI_GPUMEM_MIB[step.key]
+        container = pod_spec["containers"][0]
+        container["resources"]["limits"]["nvidia.com/gpumem"] = quota_mib
+        container.setdefault("env", []).append(
+            {"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota_mib)}
+        )
 
     if step.device == DeviceType.L4:
         num_gpus = step.num_devices or 1

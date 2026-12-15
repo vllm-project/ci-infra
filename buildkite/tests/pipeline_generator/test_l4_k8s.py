@@ -43,7 +43,9 @@ def test_default_l4_steps_also_retry_the_infra_exit_codes():
         if not isinstance(c.get("exit_status"), list)
     }
     assert {-1, 1, 128, 255, 94} <= statuses
-    assert {"exit_status": [201, 202, 203, 204, 205], "limit": 1} in L4_RETRY["automatic"]
+    assert {"exit_status": [201, 202, 203, 204, 205], "limit": 1} in L4_RETRY[
+        "automatic"
+    ]
     assert L4_RETRY["automatic"][-2:] == [
         {"signal_reason": "agent_stop", "limit": 1},
         {"signal_reason": "agent_refused", "limit": 1},
@@ -66,7 +68,7 @@ def test_4gpu_l4_step_uses_k8s_plugin():
     assert annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] == "false"
 
     pod_spec = k8s["podSpec"]
-    assert pod_spec["nodeSelector"] == {"vllm.ci/gpu-pool": "l4x4"}
+    assert pod_spec["nodeSelector"] == {"vllm.ai/ci-pool": "l4-isolated"}
     assert {
         "key": "nvidia.com/gpu",
         "operator": "Exists",
@@ -85,21 +87,22 @@ def test_4gpu_l4_step_uses_k8s_plugin():
         "medium": "Memory",
         "sizeLimit": "96Gi",
     }
-    assert volumes["hf-cache"]["hostPath"] == {
-        "path": "/fsx/hf_cache",
-        "type": "DirectoryOrCreate",
-    }
-
+    assert volumes["hf-cache"] == {"name": "hf-cache", "emptyDir": {}}
+    assert all("emptyDir" in v for v in volumes.values())
+    assert pod_spec["serviceAccountName"] == "l4-job"
+    assert pod_spec["automountServiceAccountToken"] is False
+    assert pod_spec["hostNetwork"] is False
+    assert pod_spec["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
     env = {entry["name"]: entry for entry in container["env"]}
     assert env["HF_TOKEN"]["valueFrom"]["secretKeyRef"] == {
-        "name": "hf-token-secret",
-        "key": "token",
-    }
-    assert env["BUILDKITE_ANALYTICS_TOKEN"]["valueFrom"]["secretKeyRef"] == {
-        "name": "buildkite-analytics-token",
+        "name": "hf-readonly-token",
         "key": "token",
         "optional": True,
     }
+    assert "BUILDKITE_ANALYTICS_TOKEN" not in env
+    assert env["HF_HOME"]["value"] == "/fsx/hf_cache"
 
 
 def test_1gpu_l4_step_uses_k8s_plugin():
@@ -130,7 +133,6 @@ def test_l4_step_without_num_devices_defaults_to_one_gpu():
     assert container["resources"]["requests"]["cpu"] == "10"
 
 
-
 @pytest.mark.parametrize(
     "retry",
     [
@@ -145,6 +147,7 @@ def test_exit_minus_one_has_one_retry_budget_whatever_the_signal(retry):
     # run three times. Timeouts are told apart by the job's signal_reason.
     minus_one_rules = [r for r in retry["automatic"] if r.get("exit_status") == -1]
     assert minus_one_rules == [{"exit_status": -1, "limit": 1}]
+
 
 def test_l4_step_keeps_explicit_retry():
     explicit_retry = {"automatic": [{"exit_status": 5, "limit": 3}]}

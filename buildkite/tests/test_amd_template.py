@@ -153,10 +153,20 @@ def test_build_sh_layout_renders_vllm_build_steps(ci_repo):
 
     gpu = steps["MoE"]
     assert gpu["depends_on"] == "image-build-amd"
+    assert gpu["env"]["VLLM_TEST_COMMANDS"].startswith("(command amd-smi || true)")
     pod = gpu["plugins"][0]["kubernetes"]["podSpecPatch"]
     assert pod["containers"][0]["image"] == f"{ci_repo}:build-$BUILDKITE_BUILD_ID"
     assert [v["name"] for v in pod["volumes"]] == ["devshm"]
     assert [m["name"] for m in pod["containers"][0]["volumeMounts"]] == ["devshm"]
+
+
+def test_native_pods_can_trace_their_own_processes():
+    """vLLM's stack dump of a hung test's child processes needs SYS_PTRACE."""
+    pod = _render()["MoE"]["plugins"][0]["kubernetes"]["podSpecPatch"]
+    assert pod["containers"][0]["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"add": ["IPC_LOCK", "SYS_PTRACE"]},
+    }
 
 
 @pytest.mark.parametrize("build_steps", [[], BUILD_STEPS])
@@ -269,9 +279,82 @@ def test_bootstrap_trust_rule(pr, repo, aiter, expected, branch):
     assert out.stdout.strip() == expected
 
 
+def test_mi300_dpx_pools_render_unified_queue_with_gpu_size():
+    pools = ["mi300_dpx", "mi300_dpx_2", "mi300_dpx_4"]
+    rendered = minijinja.render_str(
+        TEMPLATE,
+        branch="main",
+        list_file_diff="",
+        mirror_hw="amdproduction",
+        run_all="0",
+        nightly="0",
+        aiter_nightly="0",
+        amd_build_steps=BUILD_STEPS,
+        ci_repo="rocm/vllm-ci",
+        steps=[
+            {
+                "label": f"DPX {pool}",
+                "agent_pool": pool,
+                "mirror_hardwares": ["amdproduction"],
+                "dind": False,
+                "commands": ["true"],
+            }
+            for pool in pools
+        ],
+    )
+    steps = yaml.safe_load(rendered)[0]["steps"]
+    by_label = {s["label"]: s for s in steps if "label" in s}
+    expected = {"mi300_dpx": "1", "mi300_dpx_2": "2", "mi300_dpx_4": "4"}
+    for pool, size in expected.items():
+        agents = by_label[f"DPX {pool}"]["agents"]
+        assert agents == {"queue": "amd_mi300_dpx", "gpu_size": size}, pool
+
+
+@pytest.mark.parametrize(
+    "pool,expected_count",
+    [("mi300_dpx", "1"), ("mi300_dpx_2", "2"), ("mi300_dpx_4", "4")],
+)
+def test_mi300_dpx_expected_gpu_count_follows_pool_without_num_gpus(pool, expected_count):
+    """Without num_gpus, the render-device check must expect the pool's partition
+    count. mi300_dpx_4 used to fall back to 1 and fail the exact-count check."""
+    rendered = minijinja.render_str(
+        TEMPLATE,
+        branch="main",
+        list_file_diff="",
+        mirror_hw="amdproduction",
+        run_all="0",
+        nightly="0",
+        aiter_nightly="0",
+        amd_build_steps=BUILD_STEPS,
+        ci_repo="rocm/vllm-ci",
+        steps=[
+            {
+                "label": f"DPX {pool}",
+                "agent_pool": pool,
+                "mirror_hardwares": ["amdproduction"],
+                "dind": False,
+                "commands": ["true"],
+            }
+        ],
+    )
+    (step,) = [
+        s
+        for s in yaml.safe_load(rendered)[0]["steps"]
+        if s.get("label") == f"DPX {pool}"
+    ]
+    assert step["env"]["VLLM_CI_EXPECTED_GPU_COUNT"] == expected_count
+    pod_env = step["plugins"][0]["kubernetes"]["podSpecPatch"]["containers"][0]["env"]
+    values = {e["name"]: e.get("value") for e in pod_env}
+    assert values["VLLM_CI_EXPECTED_GPU_COUNT"] == expected_count
+
+
 @pytest.mark.parametrize(
     "env",
-    [{"BUILDKITE_SOURCE": "trigger_job"}, {"BUILDKITE_TRIGGERED_FROM_BUILD_ID": "1"}],
+    [
+        {"BUILDKITE_SOURCE": "trigger_job"},
+        {"BUILDKITE_TRIGGERED_FROM_BUILD_ID": "1"},
+        {"ROCM_TOT": "1"},
+    ],
 )
 def test_bootstrap_trust_rule_excludes_triggered_builds(env):
     # A PR job can upload a trigger step that builds main with any commit.

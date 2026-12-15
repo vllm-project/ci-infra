@@ -109,6 +109,7 @@ def build_sh_layout(tmp_path, monkeypatch):
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "false")
     monkeypatch.setenv("BUILDKITE_BRANCH", "main")
     monkeypatch.delenv("AITER_NIGHTLY", raising=False)
+    monkeypatch.delenv("ROCM_TOT", raising=False)
     monkeypatch.delenv("BUILDKITE_SOURCE", raising=False)
     monkeypatch.delenv("BUILDKITE_TRIGGERED_FROM_BUILD_ID", raising=False)
     return monkeypatch
@@ -121,6 +122,7 @@ def build_sh_layout(tmp_path, monkeypatch):
         ({"BUILDKITE_PULL_REQUEST": "42"}, "rocm/vllm-dev"),
         ({"BUILDKITE_REPO": "git@github.com:someone/vllm.git"}, "rocm/vllm-dev"),
         ({"AITER_NIGHTLY": "1"}, "rocm/vllm-dev"),
+        ({"ROCM_TOT": "1"}, "rocm/vllm-dev"),
         ({"BUILDKITE_BRANCH": "releases/v0.99"}, "rocm/vllm-dev"),
         # A trigger step uploaded by a PR job can build main with any commit.
         ({"BUILDKITE_SOURCE": "trigger_job"}, "rocm/vllm-dev"),
@@ -190,19 +192,23 @@ def test_amd_cpu_step_gets_only_the_repo_wide_retries():
 
 
 @pytest.mark.parametrize(
-    ("device", "queue", "dind", "expected_gpu_count"),
+    ("device", "queue", "dind", "expected_gpu_count", "gpu_size_tag"),
     [
-        ("mi300_4", AgentQueue.AMD_MI300_4, False, "4"),
-        ("mi300_4", AgentQueue.AMD_MI300_4, True, "4"),
-        ("mi325_1", AgentQueue.AMD_MI325_1, False, "1"),
-        ("mi325_1", AgentQueue.AMD_MI325_1, True, "1"),
-        ("mi355_dpx", AgentQueue.AMD_MI355_DPX, False, "1"),
-        ("mi355_dpx", AgentQueue.AMD_MI355_DPX, True, "1"),
-        ("mi300_dpx", AgentQueue.AMD_MI300_DPX, False, "1"),
-        ("mi300_dpx", AgentQueue.AMD_MI300_DPX, True, "1"),
+        ("mi300_4", AgentQueue.AMD_MI300_4, False, "4", False),
+        ("mi300_4", AgentQueue.AMD_MI300_4, True, "4", False),
+        ("mi325_1", AgentQueue.AMD_MI325_1, False, "1", False),
+        ("mi325_1", AgentQueue.AMD_MI325_1, True, "1", False),
+        ("mi355_dpx", AgentQueue.AMD_MI355_DPX, False, "1", False),
+        ("mi355_dpx", AgentQueue.AMD_MI355_DPX, True, "1", False),
+        ("mi300_dpx", AgentQueue.AMD_MI300_DPX, False, "1", True),
+        ("mi300_dpx", AgentQueue.AMD_MI300_DPX, True, "1", True),
+        ("gfx1151", AgentQueue.AMD_GFX1151, False, "1", False),
+        ("gfx1201", AgentQueue.AMD_GFX1201, False, "1", False),
     ],
 )
-def test_direct_amd_gpu_steps_use_dind_flag(device, queue, dind, expected_gpu_count):
+def test_direct_amd_gpu_steps_use_dind_flag(
+    device, queue, dind, expected_gpu_count, gpu_size_tag
+):
     step = Step(
         label="AMD direct test",
         group="Direct AMD",
@@ -227,10 +233,15 @@ def test_direct_amd_gpu_steps_use_dind_flag(device, queue, dind, expected_gpu_co
         "mi325_1": "MI325",
         "mi355_dpx": "MI355 DPX",
         "mi300_dpx": "MI300 DPX",
+        "gfx1151": "Strix Halo",
+        "gfx1201": "R9700",
     }[device]
     assert command_step.label == f":amd: ({tag}) AMD direct test"
     assert command_step.depends_on == ["image-build-amd"]
-    assert command_step.agents == {"queue": queue}
+    expected_agents = {"queue": queue}
+    if gpu_size_tag:
+        expected_agents["gpu_size"] = expected_gpu_count
+    assert command_step.agents == expected_agents
     assert command_step.commands == [
         "bash .buildkite/scripts/hardware_ci/run-amd-test.sh",
     ]
@@ -345,6 +356,35 @@ def test_mi250_steps_share_one_queue_split_by_gpu_size(device, gpu_size):
     assert command_step.env["VLLM_CI_EXPECTED_GPU_COUNT"] == gpu_size
 
 
+@pytest.mark.parametrize(
+    "device,gpu_size",
+    [("mi300_dpx", "1"), ("mi300_dpx_2", "2"), ("mi300_dpx_4", "4")],
+)
+def test_mi300_dpx_steps_share_one_queue_split_by_gpu_size(device, gpu_size):
+    """MI300 DPX jobs (all partition counts) route to the unified
+    amd_mi300_dpx queue with a gpu_size tag, never to per-count sub-queues."""
+    step = Step(
+        label="MI300 DPX test",
+        group="Direct AMD",
+        key=f"amd-{device}",
+        device=device,
+        dind=False,
+        agent_tags={"gpu_size": "99", "queue": "other", "label": "x"},
+        commands=["pytest tests/foo.py"],
+    )
+
+    command_step = _render_single_step(step).steps[-1]
+
+    assert command_step.agents == {
+        "queue": AgentQueue.AMD_MI300_DPX,
+        "gpu_size": gpu_size,
+        "label": "x",
+    }
+    assert command_step.env["VLLM_CI_EXPECTED_GPU_COUNT"] == gpu_size
+    pod_patch = command_step.plugins[0]["kubernetes"]["podSpecPatch"]
+    assert "resources" not in pod_patch["containers"][0]
+
+
 def test_rocm_debug_agent_setup_is_opt_in(monkeypatch):
     monkeypatch.setenv(amd.ROCM_DEBUG_AGENT_ENV_VAR, "1")
     step = Step(
@@ -427,7 +467,11 @@ def test_amd_mirror_uses_shared_gating_with_amd_dependency_fallback(
     assert len(amd_group.steps) == 1
     assert amd_command_step.key == "amd-mirrored-test"
     assert amd_command_step.depends_on == ["image-build-amd"]
-    assert amd_command_step.agents == {"queue": queue}
+    cfg = amd.AMD_DEVICE_CONFIGS[device]
+    expected_agents = {"queue": queue}
+    if cfg.gpu_size_tag:
+        expected_agents["gpu_size"] = str(cfg.default_gpu_count)
+    assert amd_command_step.agents == expected_agents
     assert amd_command_step.soft_fail is False
     assert "ROCm debug agent disabled" in (amd_command_step.env["VLLM_TEST_COMMANDS"])
 
@@ -563,7 +607,11 @@ def test_dind_false_mirror_uses_native_runner_gating(fake_global_config, device,
     amd_command_step = amd_group.steps[0]
     assert isinstance(amd_command_step, buildkite_step.BuildkiteCommandStep)
     assert amd_command_step.key == "amd-native-mirrored-test"
-    assert amd_command_step.agents == {"queue": queue}
+    cfg = amd.AMD_DEVICE_CONFIGS[device]
+    expected_agents = {"queue": queue}
+    if cfg.gpu_size_tag:
+        expected_agents["gpu_size"] = str(cfg.default_gpu_count)
+    assert amd_command_step.agents == expected_agents
     assert amd_command_step.env["VLLM_CI_EXPECTED_GPU_COUNT"] == "1"
     assert amd_command_step.plugins is not None
     pod_patch = amd_command_step.plugins[0]["kubernetes"]["podSpecPatch"]
@@ -605,6 +653,30 @@ def test_native_amd_no_gpu_preserves_allocation_contract(device):
             "limits": {"amd.com/gpu": "0"},
             "requests": {"amd.com/gpu": "0"},
         }
+
+
+@pytest.mark.parametrize("device", ["mi300_1", "mi355_dpx"])
+def test_native_amd_pods_can_trace_their_own_processes(device):
+    """vLLM's stack dump of a hung test's child processes needs SYS_PTRACE."""
+    step = Step(
+        label="Native AMD test",
+        group="Direct AMD",
+        device=device,
+        dind=False,
+        commands=["pytest tests/foo.py"],
+    )
+
+    command_step = next(
+        s
+        for s in _render_single_step(step).steps
+        if isinstance(s, buildkite_step.BuildkiteCommandStep)
+    )
+
+    container = command_step.plugins[0]["kubernetes"]["podSpecPatch"]["containers"][0]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"add": ["IPC_LOCK", "SYS_PTRACE"]},
+    }
 
 
 def test_untagged_mirror_defaults_to_dind(
@@ -853,7 +925,15 @@ def test_amd_mirror_without_timeout_uses_standard_timeout(fake_global_config):
         ),
         ("LM Eval Small Models", "mi355_dpx", ":amd: (MI355 DPX) LM Eval Small Models"),
         ("LM Eval Small Models", "mi300_dpx", ":amd: (MI300 DPX) LM Eval Small Models"),
+        ("LM Eval Small Models", "mi300_dpx_2", ":amd: (MI300 DPX) LM Eval Small Models"),
+        ("LM Eval Small Models", "mi300_dpx_4", ":amd: (MI300 DPX) LM Eval Small Models"),
         (":amd: (MI355) Fusion E2E TP2", "mi355_2", ":amd: (MI355) Fusion E2E TP2"),
+        ("GPQA Eval (GPT-OSS)", "gfx1151", ":amd: (Strix Halo) GPQA Eval (GPT-OSS)"),
+        (
+            ":nvidia: (DGX Spark) GPQA Eval (GPT-OSS)",
+            "gfx1201",
+            ":amd: (R9700) GPQA Eval (GPT-OSS)",
+        ),
         (":docker: Refresh ROCm base", "amd_cpu", ":docker: Refresh ROCm base"),
     ],
 )
@@ -977,6 +1057,8 @@ def test_amd_mirror_parallelism_override(fake_global_config, amd_parallelism, ex
         ("amd_cpu", True),
         ("mi300_2", True),
         ("mi355_8", True),
+        ("gfx1151", True),
+        ("gfx1201", True),
         ("h100", False),
         (None, False),
     ],
@@ -1038,6 +1120,51 @@ def test_amd_run_all_off_keeps_dependency_rules(fake_global_config):
     assert not buildkite_step._step_should_run(
         native, fake_global_config["list_file_diff"]
     )
+
+
+def test_step_amd_run_all_excludes_leave_those_files_to_its_dependencies(
+    fake_global_config,
+):
+    fake_global_config.update(
+        amd_run_all=True,
+        amd_run_all_patterns=["csrc/", "requirements/rocm.txt"],
+        amd_run_all_exclude_patterns=["csrc/cpu/"],
+    )
+    (_, native) = _mirrored_and_native()
+    scoped = native.model_copy(
+        update={
+            "amd_run_all_exclude_patterns": ["csrc/"],
+            "source_file_dependencies": ["tests/amd/", "csrc/kimi_k3/"],
+        }
+    )
+    run = buildkite_step._step_should_run
+
+    assert run(native, ["csrc/sampler.cu"]), "without the field: every csrc/ file"
+    assert not run(scoped, ["csrc/sampler.cu"]), "a kernel it does not list"
+    assert run(scoped, ["csrc/kimi_k3/fused_kda_chunk_kernel_rocm.cu"]), "one it lists"
+    assert run(scoped, ["csrc/sampler.cu", "requirements/rocm.txt"]), "other patterns"
+
+
+def test_a_mirror_sets_its_own_amd_run_all_excludes(fake_global_config):
+    fake_global_config.update(amd_run_all=True, amd_run_all_patterns=["csrc/"])
+    (mirrored, _) = _mirrored_and_native()
+    amd = {
+        **mirrored.mirror["amd"],
+        "amd_run_all_exclude_patterns": ["csrc/"],
+        "source_file_dependencies": ["csrc/kimi_k3/"],
+    }
+    effective = buildkite_step._get_amd_mirror_effective_step
+    run = buildkite_step._step_should_run
+
+    assert run(effective(mirrored, mirrored.mirror["amd"]), ["csrc/sampler.cu"])
+    assert not run(effective(mirrored, amd), ["csrc/sampler.cu"])
+    assert run(effective(mirrored, amd), ["csrc/kimi_k3/x.cu"]), "one it lists"
+    on_step = mirrored.model_copy(update={"amd_run_all_exclude_patterns": ["csrc/"]})
+    assert not run(effective(on_step, mirrored.mirror["amd"]), ["csrc/sampler.cu"]), (
+        "the step's own carry to its mirror"
+    )
+    with pytest.raises(ValueError, match="amd_run_all_exclude_patterns must be a list"):
+        effective(mirrored, {**amd, "amd_run_all_exclude_patterns": "csrc/"})
 
 
 def test_cuda_only_run_all_runs_cuda_steps_and_leaves_amd_to_its_own_rules(

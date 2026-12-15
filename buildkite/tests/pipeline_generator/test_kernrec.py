@@ -328,6 +328,26 @@ def test_amd_skip_steps_unarm_only_their_exact_amd_mirror(
     assert waits_for == skipped | armed | {f"amd-{key}" for key in armed}
 
 
+@pytest.mark.parametrize("device", sorted(buildkite_step.KERNREC_AMD_SKIP_DEVICES))
+@pytest.mark.parametrize("mirror", [False, True])
+def test_amd_skip_devices_stay_unarmed(monkeypatch, fake_global_config, device, mirror):
+    """A device the ROCm recorder has not run on stays unrecorded, as its own
+    step or as a mirror; the mirrored CUDA step still records."""
+    monkeypatch.setenv(recorder_switches.KERNREC_ENV_VAR, "1")
+    monkeypatch.setenv(recorder_switches.KERNREC_AMD_ENV_VAR, "1")
+    fake_global_config["run_amd"] = True
+    fake_global_config["nightly"] = "1"
+    step = _gpu_step(
+        **({"mirror": {"amd": {"device": device}}} if mirror else {"device": device})
+    )
+    steps = {s.key: s for group in _rendered_groups(step) for s in group.steps}
+    amd = steps["amd-kernels" if mirror else "kernels"]
+    assert not buildkite_step._carries(amd, "kernrec")
+    assert buildkite_step.KERNREC_ARTIFACT_PATH not in (amd.artifact_paths or [])
+    if mirror:
+        assert buildkite_step._carries(steps["kernels"], "kernrec")
+
+
 @pytest.mark.parametrize("cuda,amd", [(1, 0), (0, 1)])
 def test_cuda_and_amd_switches_arm_their_backend_alone(
     monkeypatch, fake_global_config, cuda, amd

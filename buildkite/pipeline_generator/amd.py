@@ -140,8 +140,9 @@ def rocm_build_layout() -> bool:
 
 def rocm_ci_repo() -> str:
     """The trust rule: only non-PR builds of vllm-project/vllm main, not the
-    AITER nightly, write rocm/vllm-ci. A build triggered from another build is
-    excluded: a PR job can upload a trigger step with any branch and commit."""
+    AITER or ROCm nightly, write rocm/vllm-ci. A build triggered from another
+    build is excluded: a PR job can upload a trigger step with any branch and
+    commit."""
     repo = os.getenv("BUILDKITE_REPO", "")
     trusted = (
         os.getenv("BUILDKITE_PULL_REQUEST") == "false"
@@ -150,6 +151,7 @@ def rocm_ci_repo() -> str:
         and not os.getenv("BUILDKITE_TRIGGERED_FROM_BUILD_ID")
         and re.search(r"[/:]vllm-project/vllm(\.git)?$", repo)
         and os.getenv("AITER_NIGHTLY") != "1"
+        and os.getenv("ROCM_TOT") != "1"
     )
     return "rocm/vllm-ci" if trusted else "rocm/vllm-dev"
 
@@ -205,7 +207,13 @@ AMD_DEVICE_CONFIGS = {
     DeviceType.AMD_MI300_4.value: AmdDeviceConfig(AgentQueue.AMD_MI300_4, 4, "gfx942"),
     DeviceType.AMD_MI300_8.value: AmdDeviceConfig(AgentQueue.AMD_MI300_8, 8, "gfx942"),
     DeviceType.AMD_MI300_DPX.value: AmdDeviceConfig(
-        AgentQueue.AMD_MI300_DPX, 1, "gfx942", uses_dra=True
+        AgentQueue.AMD_MI300_DPX, 1, "gfx942", uses_dra=True, gpu_size_tag=True
+    ),
+    DeviceType.AMD_MI300_DPX_2.value: AmdDeviceConfig(
+        AgentQueue.AMD_MI300_DPX, 2, "gfx942", uses_dra=True, gpu_size_tag=True
+    ),
+    DeviceType.AMD_MI300_DPX_4.value: AmdDeviceConfig(
+        AgentQueue.AMD_MI300_DPX, 4, "gfx942", uses_dra=True, gpu_size_tag=True
     ),
     DeviceType.AMD_MI325_1.value: AmdDeviceConfig(AgentQueue.AMD_MI325_1, 1, "gfx942"),
     DeviceType.AMD_MI325_2.value: AmdDeviceConfig(AgentQueue.AMD_MI325_2, 2, "gfx942"),
@@ -218,6 +226,13 @@ AMD_DEVICE_CONFIGS = {
     DeviceType.AMD_MI355_2.value: AmdDeviceConfig(AgentQueue.AMD_MI355_2, 2, "gfx950"),
     DeviceType.AMD_MI355_4.value: AmdDeviceConfig(AgentQueue.AMD_MI355_4, 4, "gfx950"),
     DeviceType.AMD_MI355_8.value: AmdDeviceConfig(AgentQueue.AMD_MI355_8, 8, "gfx950"),
+    DeviceType.AMD_GFX1151.value: AmdDeviceConfig(AgentQueue.AMD_GFX1151, 1, "gfx1151"),
+    DeviceType.AMD_GFX1201.value: AmdDeviceConfig(AgentQueue.AMD_GFX1201, 1, "gfx1201"),
+}
+
+AMD_RDNA_LABEL_TAGS = {
+    DeviceType.AMD_GFX1151.value: "Strix Halo",
+    DeviceType.AMD_GFX1201.value: "R9700",
 }
 
 
@@ -264,6 +279,23 @@ def valid_amd_gpu_devices() -> List[str]:
     return list(AMD_DEVICE_CONFIGS)
 
 
+# The vLLM script each AMD nightly needs; without it the nightly would test the pinned stack.
+AMD_NIGHTLY_SCRIPTS = {
+    "AITER_NIGHTLY": ".buildkite/scripts/rocm/build.sh",
+    "ROCM_TOT": ".buildkite/scripts/rocm/select_rocm_nightly.py",
+}
+
+
+def amd_nightly(config: dict) -> Optional[str]:
+    """The flag of the scheduled AMD nightly this build is, if any: the newest
+    ROCm (ROCM_TOT) or AITER (AITER_NIGHTLY)."""
+    if config.get("rocm_tot") == "1":
+        return "ROCM_TOT"
+    if config.get("aiter_nightly") == "1":
+        return "AITER_NIGHTLY"
+    return None
+
+
 def runs_in_aiter_nightly(device: Optional[str]) -> bool:
     """AMD build steps, and GPU jobs on an AITER arch."""
     if _device_value(device) == DeviceType.AMD_CPU.value:
@@ -281,15 +313,19 @@ _LABEL_HARDWARE_PREFIX = re.compile(r"^:[a-z0-9_+-]+: \([^)]*\) ")
 
 
 def get_amd_label_tag(device: Optional[str]) -> str:
-    """The hardware tag of an AMD GPU label: "<FAMILY> DPX" for a *_dpx device
-    ("mi300_dpx" -> "MI300 DPX"), else the pool's family ("mi300_1" -> "MI300");
-    empty for non-GPU devices."""
+    """The hardware tag of an AMD GPU label: "<FAMILY> DPX" for any *_dpx*
+    device ("mi300_dpx" -> "MI300 DPX", "mi300_dpx_2" -> "MI300 DPX"), else the
+    pool's family ("mi300_1" -> "MI300"); the product name for an RDNA device
+    ("gfx1201" -> "R9700"); empty for non-GPU devices."""
     value = _device_value(device) or ""
+    if value in AMD_RDNA_LABEL_TAGS:
+        return AMD_RDNA_LABEL_TAGS[value]
     if not value.startswith("mi"):
         return ""
-    if value.endswith("_dpx"):
-        return f"{value.removesuffix('_dpx').upper()} DPX"
-    return value.split("_", 1)[0].upper()
+    parts = value.split("_")
+    if "dpx" in parts:
+        return f"{parts[0].upper()} DPX"
+    return parts[0].upper()
 
 
 def get_amd_label(label: str, device: Optional[str]) -> str:
@@ -493,7 +529,9 @@ def get_amd_k8s_plugin(
                         "imagePullPolicy": "Always",
                         "securityContext": {
                             "allowPrivilegeEscalation": False,
-                            "capabilities": {"add": ["IPC_LOCK"]},
+                            # SYS_PTRACE: vLLM's amd_ci_fast_exit.py dumps the stacks
+                            # of a hung test's child processes with py-spy.
+                            "capabilities": {"add": ["IPC_LOCK", "SYS_PTRACE"]},
                         },
                         "volumeMounts": [
                             {"name": "devshm", "mountPath": "/dev/shm"},
