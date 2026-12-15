@@ -29,7 +29,7 @@ from amd import (
     rocm_ci_repo,
     runs_on,
 )
-from step import Step
+from step import HAMI_MIRROR_QUEUES, HamiMirrorStep, Step
 from utils_lib.docker_utils import (
     get_image,
     get_ecr_cache_registry,
@@ -399,29 +399,7 @@ K8S_PLUGIN_DEVICES = (
 
 
 def _uses_k8s_plugin(step: Step) -> bool:
-    return step.device in K8S_PLUGIN_DEVICES
-
-
-# Postmerge canary only. The queue and pod must switch together.
-B300_HAMI_PILOTS = {
-    "kernels-mhc-test-b200",
-    "kernels-minimax-m3-attention-b200",
-    "kimi-k3-unit-tests-b200",
-}
-
-
-def _uses_verda_b300(step: Step) -> bool:
-    config = get_global_config()
-    return (
-        uses_b200_hami(step)
-        and step.key in B300_HAMI_PILOTS
-        and step.key
-        in map(str.strip, os.getenv("VLLM_CI_B300_HAMI_KEYS", "").split(","))
-        and config.get("github_repo_name") == "vllm-project/vllm"
-        and config["branch"] == "main"
-        and config.get("pull_request") == "false"
-        and config.get("torch_nightly") != "1"
-    )
+    return isinstance(step, HamiMirrorStep) or step.device in K8S_PLUGIN_DEVICES
 
 
 def _get_step_plugin(step: Step):
@@ -434,9 +412,7 @@ def _get_step_plugin(step: Step):
     use_arm64 = step.device in (DeviceType.DGX_SPARK, DeviceType.GH200)
     use_xpu = step.device == DeviceType.INTEL_GPU_K8S
     if _uses_k8s_plugin(step):
-        return get_k8s_plugin(
-            step, get_image(use_cpu, xpu=use_xpu), verda_b300=_uses_verda_b300(step)
-        )
+        return get_k8s_plugin(step, get_image(use_cpu, xpu=use_xpu))
     elif step.device == DeviceType.ARM_CPU:
         return {"docker#v5.2.0": get_docker_plugin(step, get_image(True, True))}
     else:
@@ -444,6 +420,8 @@ def _get_step_plugin(step: Step):
 
 
 def get_agent_queue(step: Step):
+    if isinstance(step, HamiMirrorStep):
+        return HAMI_MIRROR_QUEUES[step.target]
     branch = get_global_config()["branch"]
     if step.device == DeviceType.AMD_CPU or step.device == DeviceType.AMD_CPU.value:
         return AgentQueue.AMD_CPU
@@ -488,8 +466,6 @@ def get_agent_queue(step: Step):
     elif step.device == DeviceType.B200:
         return AgentQueue.B200
     elif step.device == DeviceType.B200_K8S:
-        if _uses_verda_b300(step):
-            return AgentQueue.B300_K8S_HAMI
         if uses_b200_hami(step):
             return AgentQueue.B200_K8S_HAMI
         return AgentQueue.B200_K8S
@@ -642,6 +618,10 @@ def _amd_device(step: Step) -> Optional[str]:
 
 def _kernrec_applies(step: Step, setup_profile: SetupProfile = "nvidia") -> bool:
     """Whether the step can load a backend-specific kernel recorder."""
+    # The primary job owns selector recordings. Mirrors run the tests once
+    # without producing duplicate recorder artifacts.
+    if isinstance(step, HamiMirrorStep):
+        return False
     if setup_profile == "amd":
         enabled = (
             kernrec_amd_enabled()
@@ -782,6 +762,7 @@ def _fnrec_applies(step: Step, setup_profile: SetupProfile) -> bool:
     """
     return (
         fnrec_enabled()
+        and not isinstance(step, HamiMirrorStep)
         and setup_profile != "none"
         and not step.label.startswith(":docker:")
         and not (step.num_nodes and step.num_nodes >= 2)

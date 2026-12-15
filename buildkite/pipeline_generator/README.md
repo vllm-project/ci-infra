@@ -82,6 +82,25 @@ repositories:
   premerge: "vllm-ci-test-repo"     # Used for PR/pre-merge builds
 ```
 
+## B300 HAMi mirrors
+
+Add a `b300` entry beside any existing mirrors on a keyed, single-GPU
+`b200-k8s` or `h100` step. Set the per-GPU memory limit in MiB.
+
+```yaml
+  mirror:
+    b300:
+      label: ":nvidia: (B300) Example kernels"
+      gpu_memory_mib: 4096
+```
+
+On upstream vLLM non-PR `main` builds outside Torch nightly, this adds
+`b300-<original-key>` on `b300-k8s-hami`. The mirror follows the original
+job's selection, commands, dependencies and timeout. It runs without
+automatic sharding or selector recording. The original job and other
+mirrors keep their settings. Retry a mirror by its generated key with
+`VLLM_CI_ONLY_STEP_KEYS`. Remove the YAML entry to stop generating it.
+
 ## Jobs that are not selected
 
 A step runs when its `source_file_dependencies` match the change (or on
@@ -170,7 +189,6 @@ The generator relies on several environment variables, typically provided by Bui
 * `BUILDKITE_COMMIT`: Current commit hash.
 * `BUILDKITE_PULL_REQUEST`: Pull request number (or "false").
 * `BUILDKITE_PULL_REQUEST_BASE_BRANCH`: Base branch for PRs.
-* `VLLM_CI_B300_HAMI_KEYS`: On non-PR `main` builds of `vllm-project/vllm`, route a comma-separated subset of `kernels-mhc-test-b200,kernels-minimax-m3-attention-b200,kimi-k3-unit-tests-b200` to `b300-k8s-hami`. Set this in the generator environment. Torch nightly builds and steps with changed GPU counts keep their existing routing. Enable artifact uploads on the queue's agent token before running sharded or recorded jobs. Unset the variable to restore B200 routing on subsequent builds.
 * `NIGHTLY`: Set to "1" to auto-run the curated torch-nightly steps (those tagged `mirror.torch_nightly`).
 * `TORCH_NIGHTLY`: Set to "1" to build and run the *entire* test suite against torch nightly (full run, not just the tagged subset). Also forces a full run on the pinned torch. Intended to be set on the scheduled build. Implies `VLLM_CI_PLATFORM=cuda`, so AMD build/test steps and AMD mirrors are dropped: ROCm uses its own pinned torch and gains no signal from validating against a CUDA torch-nightly build.
 * `VLLM_CI_PLATFORM`: Set to `amd` or `cuda` to generate only that platform's jobs; every other step is dropped from the pipeline (not deferred into "Run more jobs"). `amd` keeps the AMD jobs: `amd_cpu` (the AMD build steps), the AMD GPUs and `amd-` mirrors. `cuda` keeps every other job (so for now it also keeps the few Intel, Arm and Ascend jobs). Steps are still chosen by the usual rules within the platform, so add `RUN_ALL=1` or `NIGHTLY=1` to run all of them. With `amd`, the test selector does not run, since it never picks AMD steps. `VLLM_CI_ONLY_STEP_KEYS` naming a step outside the platform fails generation.

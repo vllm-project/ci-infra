@@ -3,7 +3,7 @@ import copy
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
 from plugin.hf_token import get_hf_readonly_token_env
-from step import Step
+from step import HamiMirrorStep, Step
 
 HF_HOME = "/root/.cache/huggingface"
 
@@ -426,7 +426,7 @@ def uses_b200_hami(step: Step) -> bool:
     )
 
 
-def get_k8s_plugin(step: Step, image: str, *, verda_b300: bool = False):
+def get_k8s_plugin(step: Step, image: str):
     if step.device == DeviceType.INTEL_GPU_K8S:
         num_gpus = step.num_devices or 1
         plugin = copy.deepcopy(intel_gpu_k8s_plugin_template)
@@ -454,17 +454,18 @@ def get_k8s_plugin(step: Step, image: str, *, verda_b300: bool = False):
         plugin = copy.deepcopy(nebius_h200_plugin_template)
     elif step.device == DeviceType.A100.value:
         plugin = copy.deepcopy(a100_plugin_template)
-    elif step.device == DeviceType.B200_K8S:
+    elif step.device == DeviceType.B200_K8S or isinstance(step, HamiMirrorStep):
         plugin = copy.deepcopy(b200_plugin_template)
     elif step.device == DeviceType.L4:
         plugin = copy.deepcopy(l4_plugin_template)
 
-    if verda_b300:
-        # The Verda pool uses public ECR and has no B200 RDMA interface.
+    if isinstance(step, HamiMirrorStep):
+        # The dedicated queue selects the cluster. Use public ECR and omit
+        # the B200 pool's host-specific RDMA settings.
         pod = plugin["kubernetes"]["podSpec"]
         pod.pop("imagePullSecrets")
-        pod["serviceAccountName"] = "b300-job"
-        pod["nodeSelector"] = {"vllm.ai/ci-pool": "verda-b300"}
+        pod["serviceAccountName"] = f"{step.target}-job"
+        pod["nodeSelector"] = {}
         pod["schedulerName"] = "hami-scheduler"
         command = pod["containers"][0]
         command["securityContext"]["capabilities"] = {"drop": ["ALL"]}
@@ -485,7 +486,7 @@ def get_k8s_plugin(step: Step, image: str, *, verda_b300: bool = False):
         "nvidia.com/gpu"
     ] = step.num_devices or 1
 
-    if uses_b200_hami(step):
+    if isinstance(step, HamiMirrorStep) or uses_b200_hami(step):
         # HAMi's webhook only handles Pods carrying this label.
         metadata = plugin["kubernetes"].setdefault("metadata", {})
         metadata.setdefault("labels", {})["vllm.ci/gpu-sharing"] = "hami"
@@ -500,7 +501,11 @@ def get_k8s_plugin(step: Step, image: str, *, verda_b300: bool = False):
                 "effect": "NoSchedule",
             }
         )
-        quota_mib = HAMI_GPUMEM_MIB[step.key]
+        quota_mib = (
+            step.gpu_memory_mib
+            if isinstance(step, HamiMirrorStep)
+            else HAMI_GPUMEM_MIB[step.key]
+        )
         container = pod_spec["containers"][0]
         container["resources"]["limits"]["nvidia.com/gpumem"] = quota_mib
         container.setdefault("env", []).append(

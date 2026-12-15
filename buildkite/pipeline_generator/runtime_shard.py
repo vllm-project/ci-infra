@@ -59,7 +59,6 @@ TIMINGS_URL = "https://ci.vllm.ai/api/timings/latest"
 # returns 200 and plans from shared-run timings automatically.
 TIMINGS_FALLBACK_QUEUE: Dict[AgentQueue, AgentQueue] = {
     AgentQueue.B200_K8S_HAMI: AgentQueue.B200_K8S,
-    AgentQueue.B300_K8S_HAMI: AgentQueue.B200_K8S_HAMI,
 }
 # A first read can take over 15 s when the endpoint's cache is cold; the retry
 # waits longer.

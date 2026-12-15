@@ -52,7 +52,7 @@ from global_config import (
     init_global_config,
 )
 import main_batch
-from step import Step, group_steps, read_steps_from_job_dir
+from step import HamiMirrorStep, Step, group_steps, read_steps_from_job_dir
 import unblock_jobs
 
 # Set to "0" to upload the whole pipeline at once, as before.
@@ -250,7 +250,7 @@ class PipelineGenerator:
                 # Every step stays in the pipeline; the rest are deferred
                 # (_step_should_run), so "Run more jobs" still offers them.
                 _, scheduled = select_steps_and_dependencies(
-                    steps, global_config["selector_step_keys"]
+                    steps, global_config["selector_step_keys"], include_hami_mirrors=True
                 )
                 global_config["selector_step_keys"] = scheduled
             steps, selected_step_keys = select_steps_and_dependencies(
@@ -894,6 +894,8 @@ def select_steps_and_dependencies(
     steps: List[Step],
     requested_step_keys: Optional[FrozenSet[str]],
     platform: Optional[Platform] = None,
+    *,
+    include_hami_mirrors: bool = False,
 ) -> Tuple[List[Step], Optional[FrozenSet[str]]]:
     if requested_step_keys is None:
         return steps, None
@@ -957,6 +959,15 @@ def select_steps_and_dependencies(
             if dependency not in selected_step_keys:
                 selected_step_keys.add(dependency)
                 pending.append(dependency)
+
+    # The selector knows the source keys. Mirrors have the same prerequisites.
+    # Explicit retry builds must still be able to run either job on its own.
+    if include_hami_mirrors:
+        selected_step_keys.update(
+            step.key
+            for step in steps
+            if isinstance(step, HamiMirrorStep) and step.source_key in selected_step_keys
+        )
 
     selected = [
         step
