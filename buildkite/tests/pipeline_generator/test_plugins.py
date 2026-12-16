@@ -287,10 +287,10 @@ def test_listed_step_without_a_gpu_count_is_a_one_gpu_share(fake_global_config):
 @pytest.mark.parametrize(
     ("key", "count", "quota_mib"),
     [
-        ("fusion-e2e-tp2-quick-h100", 2, 32768),
+        ("fusion-e2e-tp2-quick-h100", 2, 13312),
         ("distributed-compile-unit-tests-2xh100", 2, 8192),
         ("kernels-deepgemm-test-h100", 1, 12288),
-        ("v1-attention-h100-mi300", None, 24576),
+        ("v1-attention-h100-mi300", None, 13312),
         ("deepseek-v4-kernel-test-h100", 1, 12288),
         ("kernels-minimax-reduce-rms-test-2-gpus", 2, 8192),
     ],
