@@ -10,16 +10,45 @@ step for whatever is left, so more can be picked later.
 Runs on a plain CPU agent, so it uses the standard library only.
 """
 
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 DEFERRED_DIR = "deferred"
 DEFERRED_FILE = "deferred_steps.json"
 SCRIPT_FILE = "unblock_jobs.py"
+RUNTIME_SHARD_FILE = "runtime_shard.py"
+PLUGIN_SCRIPT_FILE = "runtime_shard_plugin.py"
+COVERAGE_SCRIPT_FILE = "runtime_shard_coverage.py"
+ARTIFACT_FILES = (
+    DEFERRED_FILE,
+    SCRIPT_FILE,
+    RUNTIME_SHARD_FILE,
+    PLUGIN_SCRIPT_FILE,
+    COVERAGE_SCRIPT_FILE,
+)
+COVERAGE_KEY = "runtime-shard-coverage-check-more-jobs"
+RUNTIME_SHARD_ENV_VAR = "VLLM_CI_RUNTIME_SHARD"
+
+
+def _load_runtime_shard():
+    """Load runtime_shard.py by explicit path so isolated mode (`python3 -I`)
+    never needs the artifact directory or checkout on `sys.path`."""
+    module = sys.modules.get("runtime_shard")
+    if module is not None:
+        return module
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), RUNTIME_SHARD_FILE)
+    spec = importlib.util.spec_from_file_location("runtime_shard", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load {RUNTIME_SHARD_FILE} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["runtime_shard"] = module
+    spec.loader.exec_module(module)
+    return module
 
 INPUT_KEY = "run-more-jobs"
 UPLOAD_KEY = "upload-more-jobs"
@@ -110,10 +139,17 @@ def more_jobs_group(
                 ],
             }
         )
-    download = (
-        f"buildkite-agent artifact download '{artifact_dir}/*' . --step {source_job}"
+    downloads = " && ".join(
+        f"buildkite-agent artifact download '{artifact_dir}/{name}' \"$$_d/\" --step {source_job}"
+        for name in ARTIFACT_FILES
     )
-    run = f"python3 {artifact_dir}/{SCRIPT_FILE} {round_number} {artifact_dir}"
+    run = (
+        f'python3 -I "$$_d/{artifact_dir}/{SCRIPT_FILE}" '
+        f'{round_number} "$$_d/{artifact_dir}"'
+    )
+    command = (
+        f'_d=$$(mktemp -d) && trap \'rm -rf "$$_d"\' EXIT && {downloads} && {run}'
+    )
     return {
         "group": GROUP,
         "steps": [
@@ -133,7 +169,7 @@ def more_jobs_group(
                 "key": _round_key(UPLOAD_KEY, round_number),
                 "depends_on": [input_key],
                 "agents": {"queue": queue},
-                "commands": [f"{download} && {run}"],
+                "commands": [command],
             },
         ],
     }
@@ -164,6 +200,77 @@ def pick(
     return selected, remaining
 
 
+def shard_entry(
+    entry: Dict[str, Any], root: str
+) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+    """Plan and apply runtime shards for one picked deferred step.
+
+    Mutates `entry["step"]` in place when the step splits into 2+ shards, and
+    returns `(step_key, coverage_commands)` for the round's coverage check.
+    Returns None when the step is not eligible, stays one job, or runs in
+    shadow/off mode.
+    """
+    spec = entry.get("shard")
+    if not spec:
+        return None
+    step = entry["step"]
+    step_key = step["key"]
+    override = os.getenv(RUNTIME_SHARD_ENV_VAR)
+    mode = override if override else spec["mode"]
+    if mode not in ("on", "shadow"):
+        if mode != "off":
+            print(
+                f"automatic_shard ignored on {step_key}: "
+                f"{RUNTIME_SHARD_ENV_VAR}={mode} is not on, shadow or off"
+            )
+        return None
+    runtime_shard = _load_runtime_shard()
+    result, text = runtime_shard.plan_step(
+        step_key,
+        spec["commands"],
+        spec.get("working_dir"),
+        root,
+        spec["queue"],
+        spec.get("timeout_in_minutes"),
+    )
+    print(text)
+    if mode == "shadow":
+        runtime_shard.annotate(step_key, f"(shadow) {text}", "info")
+        return None
+    fallback = bool(result and result.get("fallbackPlan"))
+    if (
+        result is None
+        or fallback
+        or result["overBudget"]
+        or runtime_shard.setup_too_long(result)
+    ):
+        runtime_shard.annotate(step_key, text, "warning")
+    if result is None or result["shards"] < 2:
+        return None
+    is_amd = "amd_commands" in spec
+    base_commands = spec["amd_commands"] if is_amd else step["commands"]
+    shards, sharded_commands, env = runtime_shard.apply_plan(
+        step_key,
+        result,
+        len(spec["commands"]),
+        base_commands,
+        step.get("env"),
+        spec["checkout"],
+    )
+    step["parallelism"] = shards
+    step["label"] = f"{step['label']} Shard %N/%t"
+    if is_amd:
+        env["VLLM_TEST_COMMANDS"] = " && ".join(sharded_commands)
+    else:
+        step["commands"] = sharded_commands
+    step["env"] = env
+    artifact_paths = list(step.get("artifact_paths") or [])
+    if runtime_shard.COVERAGE_ARTIFACT_PATH not in artifact_paths:
+        artifact_paths.append(runtime_shard.COVERAGE_ARTIFACT_PATH)
+    step["artifact_paths"] = artifact_paths
+    return step_key, runtime_shard.coverage_commands(result, bool(step.get("soft_fail")))
+
+
 def _grouped(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for entry in entries:
@@ -182,12 +289,9 @@ def _meta_data_keys() -> Set[str]:
     )
 
 
-def _meta_data_get(key: str) -> str:
-    # `exists` exits 100 for a key that was never set.
-    exists = subprocess.run(["buildkite-agent", "meta-data", "exists", key])
-    if exists.returncode == 100:
+def _meta_data_get(key: str, keys: Set[str]) -> str:
+    if key not in keys:
         return ""
-    exists.check_returncode()
     return subprocess.run(
         ["buildkite-agent", "meta-data", "get", key],
         check=True,
@@ -202,27 +306,44 @@ def main(argv: List[str]) -> None:
     with open(os.path.join(artifact_dir, DEFERRED_FILE)) as f:
         deferred = json.load(f)
 
-    uploaded = set(_meta_data_get(UPLOADED_META_KEY).split())
+    # One listing covers the history, free text and all checkboxes.
+    keys = _meta_data_keys()
+    uploaded = set(_meta_data_get(UPLOADED_META_KEY, keys).split())
     entries = [e for e in deferred["steps"] if e["step"]["key"] not in uploaded]
     # A multiple select stores its values newline-separated; the text field
     # takes keys one per line, or separated by spaces or commas.
     picked = set(
-        _meta_data_get(_round_key(FIELD_KEY, round_number)).replace(",", " ").split()
+        _meta_data_get(_round_key(FIELD_KEY, round_number), keys).replace(",", " ").split()
     )
     # One lookup per ticked box, not per job: an unticked one sets no key.
-    ticked = _meta_data_keys()
     for key, _, _ in _job_fields(entries, round_number):
-        if key in ticked:
-            picked.update(_meta_data_get(key).split())
+        picked.update(_meta_data_get(key, keys).split())
     selected, remaining = pick(entries, picked)
 
+    coverage_steps: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in selected:
+        sharded = shard_entry(entry, os.getcwd())
+        if sharded is not None:
+            step_key, commands = sharded
+            coverage_steps[step_key] = commands
+
     groups = _grouped(selected)
+    if coverage_steps:
+        check = _load_runtime_shard().coverage_step(
+            coverage_steps,
+            key=f"{COVERAGE_KEY}-{round_number}",
+            label=f":mag: Check every test ran (more jobs #{round_number})",
+            queue=deferred["queue"],
+            retry=deferred["coverage_retry"],
+            timeout_in_minutes=deferred["coverage_timeout_in_minutes"],
+        )
+        groups.append({"group": deferred["coverage_group"], "steps": [check]})
     if remaining:
         groups.append(
             more_jobs_group(
                 remaining,
                 round_number + 1,
-                artifact_dir,
+                deferred["artifact_dir"],
                 deferred["source_job"],
                 deferred["queue"],
             )

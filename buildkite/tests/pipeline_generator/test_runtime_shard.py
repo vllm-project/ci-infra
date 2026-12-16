@@ -1433,7 +1433,8 @@ def test_fetch_timings_success_resets_the_failure_count(monkeypatch):
     assert rs._timings_failures == 0
 
 
-def test_fetch_timings_hami_b200_falls_back_to_b200_k8s_on_404(monkeypatch):
+@pytest.mark.parametrize("queue", [AgentQueue.B200_K8S_HAMI, AgentQueue.B200_K8S_HAMI.value])
+def test_fetch_timings_hami_b200_falls_back_to_b200_k8s_on_404(monkeypatch, queue):
     calls = []
     missing = urllib.error.HTTPError("u", 404, "not found", {}, None)
 
@@ -1445,7 +1446,7 @@ def test_fetch_timings_hami_b200_falls_back_to_b200_k8s_on_404(monkeypatch):
 
     monkeypatch.setattr(rs, "_timings_failures", 0)
     monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
-    result = rs.fetch_timings("v1-attention-b200", AgentQueue.B200_K8S_HAMI)
+    result = rs.fetch_timings("v1-attention-b200", queue)
     assert result == {"files": [{"path": "a.py", "medianMs": 100}]}
     assert len(calls) == 2
     assert "queue=b200-k8s-hami" in calls[0]
