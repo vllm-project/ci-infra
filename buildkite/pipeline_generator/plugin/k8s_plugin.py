@@ -384,7 +384,7 @@ intel_gpu_k8s_plugin_template = {
 # shortcut: a hand list for one node; move the quota into the step config if
 # the pilot is extended.
 HAMI_GPUMEM_MIB = {
-    "v1-attention-b200": 32768,
+    "v1-attention-b200": 24576,
     "kernels-root-misc-test-b200": 24576,
     "kimi-k3-unit-tests-b200": 6144,
     "kernels-mhc-test-b200": 4096,
@@ -392,7 +392,7 @@ HAMI_GPUMEM_MIB = {
     "deepseek-v4-kernel-test-b200": 8192,
     "kernels-minimax-m3-attention-b200": 8192,
     "fusion-and-compile-unit-tests-2xb200": 8192,
-    "kernels-fusedmoe-layer-test-2-b200s": 24576,
+    "kernels-fusedmoe-layer-test-2-b200s": 16384,
     "fusion-e2e-tp2-b200": 24576,
     "preload-mooncake-store-2xb200": 32768,
     "nemotron-shortcut-unit-tests-b200": 18432,

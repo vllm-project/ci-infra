@@ -89,7 +89,7 @@ def test_arm_cpu_plugin_has_no_gpus_and_mounts_the_agent_hf_cache(
 @pytest.mark.parametrize(
     ("key", "gpus", "gpumem_mib"),
     [
-        ("v1-attention-b200", 1, 32768),
+        ("v1-attention-b200", 1, 24576),
         ("kernels-root-misc-test-b200", 1, 24576),
         ("kimi-k3-unit-tests-b200", 1, 6144),
         ("kernels-mhc-test-b200", 1, 4096),
@@ -97,7 +97,7 @@ def test_arm_cpu_plugin_has_no_gpus_and_mounts_the_agent_hf_cache(
         ("deepseek-v4-kernel-test-b200", 1, 8192),
         ("kernels-minimax-m3-attention-b200", 1, 8192),
         ("fusion-and-compile-unit-tests-2xb200", 1, 8192),
-        ("kernels-fusedmoe-layer-test-2-b200s", 2, 24576),
+        ("kernels-fusedmoe-layer-test-2-b200s", 2, 16384),
         ("fusion-e2e-tp2-b200", 2, 24576),
         ("preload-mooncake-store-2xb200", 2, 32768),
         ("nemotron-shortcut-unit-tests-b200", 2, 18432),
@@ -314,5 +314,5 @@ def test_listed_step_without_a_gpu_count_is_a_one_gpu_share(fake_global_config):
     plugin = k8s_plugin.get_k8s_plugin(step, "example/image:latest")
 
     limits = plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"]
-    assert limits == {"nvidia.com/gpu": 1, "nvidia.com/gpumem": 32768}
+    assert limits == {"nvidia.com/gpu": 1, "nvidia.com/gpumem": 24576}
     assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S_HAMI
