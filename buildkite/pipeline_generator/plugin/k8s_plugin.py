@@ -1,4 +1,5 @@
 import copy
+import subprocess
 
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
@@ -377,18 +378,17 @@ intel_gpu_k8s_plugin_template = {
 
 # GPU-sharing pilot: B200 step key -> HAMi GPU memory quota in MiB. These steps
 # run as a share of one card on the HAMi node (labelled gpu=on, tainted
-# nvidia.com/gpu=hami) instead of taking a whole card. A vLLM engine wants 92%
-# of the memory it sees free at start, so for steps that start engines the
-# quota must be at least 12.5x what earlier tests in the same process still
-# hold (v1-attention measured 1.7 GiB, kernels-root-misc 4.5 GiB).
+# nvidia.com/gpu=hami) instead of taking a whole card. For engines requiring
+# 92% free at startup, the quota must be at least 12.5x what earlier tests
+# still hold (about 1.4 GiB for Miscellaneous Kernels after vllm#74633).
 # shortcut: a hand list for one node; move the quota into the step config if
 # the pilot is extended.
 HAMI_GPUMEM_MIB = {
     "v1-attention-b200": 32768,
-    "kernels-root-misc-test-b200": 73728,
+    "kernels-root-misc-test-b200": 24576,
     "kimi-k3-unit-tests-b200": 6144,
     "kernels-mhc-test-b200": 4096,
-    "kernels-b200": 90000,
+    "kernels-b200": 49152,
     "deepseek-v4-kernel-test-b200": 8192,
     "kernels-minimax-m3-attention-b200": 8192,
     "fusion-and-compile-unit-tests-2xb200": 8192,
@@ -407,6 +407,30 @@ HAMI_GPUS = {
     "preload-mooncake-store-2xb200": 2,
     "nemotron-shortcut-unit-tests-b200": 2,
 }
+
+
+# Older PRs still run the memory-heavy FlexAttention and MXFP4 MoE tests.
+# Retire this fallback once builds no longer target pre-vllm#74633 checkouts.
+_KERNEL_TEST_MEMORY_FIX = "e871157ce04b2c15276c12f5678fc910ed8fdfe2"
+_PRE_FIX_KERNEL_QUOTAS_MIB = {
+    "kernels-root-misc-test-b200": 73728,
+    "kernels-b200": 90000,
+}
+
+
+def _b200_hami_quota_mib(key: str) -> int:
+    if key in _PRE_FIX_KERNEL_QUOTAS_MIB:
+        try:
+            subprocess.run(
+                ["git", "merge-base", "--is-ancestor", _KERNEL_TEST_MEMORY_FIX, "HEAD"],
+                check=True,
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            # Missing or shallow history cannot establish that the fix is present.
+            return _PRE_FIX_KERNEL_QUOTAS_MIB[key]
+    return HAMI_GPUMEM_MIB[key]
 
 
 def uses_b200_hami(step: Step) -> bool:
@@ -504,7 +528,7 @@ def get_k8s_plugin(step: Step, image: str):
         quota_mib = (
             step.gpu_memory_mib
             if isinstance(step, HamiMirrorStep)
-            else HAMI_GPUMEM_MIB[step.key]
+            else _b200_hami_quota_mib(step.key)
         )
         container = pod_spec["containers"][0]
         container["resources"]["limits"]["nvidia.com/gpumem"] = quota_mib
