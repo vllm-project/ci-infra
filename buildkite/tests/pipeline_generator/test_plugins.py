@@ -333,7 +333,6 @@ def test_h100_hami_routing_and_pod(fake_global_config, key, count, quota_mib):
         ("fusion-e2e-tp2-quick-h100", 4),
         ("v1-attention-h100-mi300", 2),
         ("v1-attention-h100-mi300-extra", 1),
-        ("kernels-fusedmoe-layer-test-2-h100s", 2),
     ],
 )
 def test_other_h100_steps_keep_whole_cards(fake_global_config, key, count):
