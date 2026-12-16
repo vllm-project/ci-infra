@@ -2,6 +2,7 @@ import pytest
 
 import amd
 import buildkite_step
+import reuse_gate
 import selector_gate
 import step as step_module
 
@@ -11,6 +12,13 @@ def _selector_off(monkeypatch):
     """The selector is on by default and would clone ci-infra and run for
     real. Tests that exercise it turn it back on themselves."""
     monkeypatch.setenv(selector_gate.SELECTOR_ENV_VAR, "off")
+
+
+@pytest.fixture(autouse=True)
+def _reuse_off(monkeypatch):
+    """Reuse would ask Buildkite for the PR's previous build. Its tests set
+    the mode themselves."""
+    monkeypatch.setenv(reuse_gate.REUSE_ENV_VAR, "off")
 
 
 @pytest.fixture

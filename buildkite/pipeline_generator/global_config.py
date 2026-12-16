@@ -47,6 +47,7 @@ class GlobalConfig(TypedDict):
     platform: Optional[Platform] = None
     automatic_shard_default: bool = False
     main_batch: Optional[Dict[str, Any]] = None
+    pr_labels: Optional[List[str]] = None
 
 
 config = None
@@ -151,6 +152,7 @@ def init_global_config(pipeline_config_path: str):
         # this generator on their own older steps, which never opted in.
         automatic_shard_default=bool(pipeline_config.get("automatic_shard_default")),
         main_batch=batch_info,
+        pr_labels=pr_labels,
     )
     if "ready-run-all-tests" in pr_labels:
         config["run_all"] = True

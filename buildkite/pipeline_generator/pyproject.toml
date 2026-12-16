@@ -32,6 +32,7 @@ py-modules = [
     "unblock_jobs",
     "selector_gate",
     "main_batch",
+    "reuse_gate",
 ]
 
 [tool.setuptools.packages.find]
