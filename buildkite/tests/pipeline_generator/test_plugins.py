@@ -1,6 +1,8 @@
-import pytest
+import subprocess
+from unittest.mock import patch
 
 import buildkite_step
+import pytest
 from constants import AgentQueue
 from plugin import docker_plugin, k8s_plugin
 from plugin.analytics import (
@@ -88,10 +90,10 @@ def test_arm_cpu_plugin_has_no_gpus_and_mounts_the_agent_hf_cache(
     ("key", "gpus", "gpumem_mib"),
     [
         ("v1-attention-b200", 1, 32768),
-        ("kernels-root-misc-test-b200", 1, 73728),
+        ("kernels-root-misc-test-b200", 1, 24576),
         ("kimi-k3-unit-tests-b200", 1, 6144),
         ("kernels-mhc-test-b200", 1, 4096),
-        ("kernels-b200", 1, 90000),
+        ("kernels-b200", 1, 49152),
         ("deepseek-v4-kernel-test-b200", 1, 8192),
         ("kernels-minimax-m3-attention-b200", 1, 8192),
         ("fusion-and-compile-unit-tests-2xb200", 1, 8192),
@@ -106,7 +108,19 @@ def test_listed_b200_step_gets_a_hami_share_on_the_sharing_node(
 ):
     step = Step(label=key, key=key, device="b200-k8s", num_devices=gpus)
 
-    plugin = k8s_plugin.get_k8s_plugin(step, "example/image:latest")
+    with patch("plugin.k8s_plugin.subprocess.run") as git:
+        plugin = k8s_plugin.get_k8s_plugin(step, "example/image:latest")
+    if key in ("kernels-root-misc-test-b200", "kernels-b200"):
+        git.assert_called_once()
+        assert git.call_args.args[0] == [
+            "git",
+            "merge-base",
+            "--is-ancestor",
+            k8s_plugin._KERNEL_TEST_MEMORY_FIX,
+            "HEAD",
+        ]
+    else:
+        git.assert_not_called()
 
     k8s = plugin["kubernetes"]
     assert k8s["metadata"] == {"labels": {"vllm.ci/gpu-sharing": "hami"}}
@@ -132,8 +146,28 @@ def test_listed_b200_step_gets_a_hami_share_on_the_sharing_node(
         "nvidia.com/gpu": gpus,
         "nvidia.com/gpumem": gpumem_mib,
     }
-    env = {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
+    env = {
+        entry["name"]: entry["value"] for entry in container["env"] if "value" in entry
+    }
     assert env["VLLM_CI_HAMI_GPUMEM_MIB"] == str(gpumem_mib)
+
+
+@pytest.mark.parametrize(
+    ("key", "quota"),
+    [("kernels-root-misc-test-b200", 73728), ("kernels-b200", 90000)],
+)
+@pytest.mark.parametrize("git_exit", [1, 128], ids=["older-pr", "unknown-commit"])
+def test_kernel_quotas_require_the_vllm_memory_fix(
+    fake_global_config, key, quota, git_exit
+):
+    step = Step(label=key, key=key, device="b200-k8s", num_devices=1)
+    error = subprocess.CalledProcessError(git_exit, "git")
+    with patch("plugin.k8s_plugin.subprocess.run", side_effect=error):
+        plugin = k8s_plugin.get_k8s_plugin(step, "example/image:latest")
+
+    container = plugin["kubernetes"]["podSpec"]["containers"][0]
+    assert container["resources"]["limits"]["nvidia.com/gpumem"] == quota
+    assert {"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota)} in container["env"]
 
 
 def test_every_b200_hami_quota_leaves_room_to_colocate():
