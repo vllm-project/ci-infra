@@ -327,8 +327,8 @@ def test_listed_step_without_a_gpu_count_is_a_one_gpu_share(fake_global_config):
         ("deepseek-v4-kernel-test-h100", 1, 12288),
         ("distributed-compile-unit-tests-2xh100", 2, 4096),
         ("kernels-minimax-reduce-rms-test-2-gpus", 2, 2048),
-        ("replayssm-e2e", 1, 39936),
-        ("replayssm-e2e-tp2", 2, 39936),
+        ("replayssm-e2e", 1, 24576),
+        ("replayssm-e2e-tp2", 2, 19456),
         ("kernels-fusedmoe-layer-test-2-h100s", 2, 13312),
     ],
 )
