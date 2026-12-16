@@ -417,10 +417,7 @@ def _get_step_plugin(step: Step):
     elif step.device == DeviceType.ARM_CPU:
         return {"docker#v5.2.0": get_docker_plugin(step, get_image(True, True))}
     plugin = get_docker_plugin(step, get_image(use_cpu, use_arm64))
-    if jit_cache.applies(step):
-        plugin["volumes"].append(
-            jit_cache.volume(get_global_config()["branch"] == "main")
-        )
+    plugin["volumes"] += jit_cache.volumes(step)
     return {"docker#v5.2.0": plugin}
 
 
@@ -1125,8 +1122,7 @@ def _get_setup_commands(step: Step, setup_profile: SetupProfile) -> List[str]:
         ]
         if _kernrec_applies(step):
             commands.append(_kernrec_setup_command())
-        if jit_cache.applies(step):
-            commands += jit_cache.setup_commands()
+        commands += jit_cache.setup_commands(step)
         return commands
 
     if setup_profile == "amd":
@@ -1198,12 +1194,8 @@ def _prepare_commands(
             else:
                 commands.append(prepared_command)
 
-    if (
-        setup_profile == "nvidia"
-        and jit_cache.applies(step)
-        and get_global_config()["branch"] == "main"
-    ):
-        commands.append(jit_cache.publish_command())
+    if setup_profile == "nvidia":
+        commands += jit_cache.publish_commands(step)
 
     if setup_profile != "none" and _kernrec_applies(step, setup_profile):
         # After the step's own commands and before the exit, so the sidecar

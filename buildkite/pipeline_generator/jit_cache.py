@@ -25,6 +25,7 @@ import zlib
 from typing import List
 
 from constants import DeviceType
+from global_config import get_global_config
 from recorder_switches import fnrec_enabled
 from step import Step
 
@@ -49,9 +50,15 @@ def applies(step: Step) -> bool:
     )
 
 
-def volume(on_main: bool) -> str:
+def _on_main() -> bool:
+    return get_global_config()["branch"] == "main"
+
+
+def volumes(step: Step) -> List[str]:
     """The node's cache, writable only by main builds."""
-    return f"{HOST_DIR}:{MOUNT}" + ("" if on_main else ":ro")
+    if not applies(step):
+        return []
+    return [f"{HOST_DIR}:{MOUNT}" + ("" if _on_main() else ":ro")]
 
 
 def _packed_script() -> str:
@@ -60,9 +67,11 @@ def _packed_script() -> str:
         return base64.b64encode(zlib.compress(f.read().encode())).decode()
 
 
-def setup_commands() -> List[str]:
+def setup_commands(step: Step) -> List[str]:
     """Write the job script and point the compilers at a private copy of the
     seed. Double quotes only; $$ is a literal $ in the uploaded pipeline."""
+    if not applies(step):
+        return []
     unpack = "import base64,sys,zlib;sys.stdout.write(zlib.decompress(base64.b64decode(sys.argv[1])).decode())"
     return [
         "echo '--- :floppy_disk: Compile cache'",
@@ -71,12 +80,14 @@ def setup_commands() -> List[str]:
     ]
 
 
-def publish_command() -> str:
+def publish_commands(step: Step) -> List[str]:
     """Main builds only, after the step's commands: only passing runs add to
     the seed (a failed command exits, or sets CI_OVERALL_STATUS when the
     build continues on failure)."""
-    return (
+    if not (applies(step) and _on_main()):
+        return []
+    return [
         f'{{ [ "$${{CI_OVERALL_STATUS:-0}}" = 0 ] && '
         f"python3 {SCRIPT} publish {WORK} {MOUNT} {MAX_MB}; }}"
         ' || echo "jit cache: publish skipped"'
-    )
+    ]

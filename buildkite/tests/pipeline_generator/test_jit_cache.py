@@ -67,9 +67,11 @@ def test_main_mounts_it_writable_and_publishes_after_the_steps_commands(monkeypa
 
 
 @pytest.mark.parametrize("status, publishes", [("", True), ("0", True), ("1", False)])
-def test_main_publishes_only_when_no_command_failed(status, publishes):
+def test_main_publishes_only_when_no_command_failed(status, publishes, monkeypatch):
+    monkeypatch.setitem(buildkite_step.get_global_config(), "branch", "main")
     # The uploaded pipeline turns $$ into $; CONTINUE_ON_FAILURE sets the status.
-    command = jit_cache.publish_command().replace("$$", "$")
+    (command,) = jit_cache.publish_commands(_step())
+    command = command.replace("$$", "$")
     script = f"python3() {{ echo published; }}\nCI_OVERALL_STATUS={status}\n{command}"
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
     assert out.returncode == 0
