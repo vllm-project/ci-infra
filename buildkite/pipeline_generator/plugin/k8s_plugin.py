@@ -408,6 +408,23 @@ HAMI_GPUS = {
     "nemotron-shortcut-unit-tests-b200": 2,
 }
 
+# Per-device limits in MiB, keyed by the step and its tested GPU count.
+HAMI_GPUMEM_MIB_H100 = {
+    ("fusion-e2e-tp2-quick-h100", 2): 32768,
+    ("distributed-compile-unit-tests-2xh100", 2): 8192,
+    ("kernels-deepgemm-test-h100", 1): 12288,
+    ("v1-attention-h100-mi300", 1): 24576,
+    ("deepseek-v4-kernel-test-h100", 1): 12288,
+    ("kernels-minimax-reduce-rms-test-2-gpus", 2): 8192,
+}
+
+
+def h100_hami_quota_mib(step: Step) -> int | None:
+    """Return the quota only for the listed H100 configuration."""
+    if step.device != DeviceType.H100:
+        return None
+    return HAMI_GPUMEM_MIB_H100.get((step.key, step.num_devices or 1))
+
 
 def uses_b200_hami(step: Step) -> bool:
     """Whether `step` runs as a HAMi GPU share on the B200 sharing pool.
@@ -486,7 +503,23 @@ def get_k8s_plugin(step: Step, image: str):
         "nvidia.com/gpu"
     ] = step.num_devices or 1
 
-    if isinstance(step, HamiMirrorStep) or uses_b200_hami(step):
+    if isinstance(step, HamiMirrorStep):
+        quota_mib = step.gpu_memory_mib
+    elif uses_b200_hami(step):
+        quota_mib = HAMI_GPUMEM_MIB[step.key]
+    else:
+        quota_mib = h100_hami_quota_mib(step)
+        if quota_mib is not None:
+            # Account for the in-memory model cache and /dev/shm on shared pods.
+            num_gpus = step.num_devices or 1
+            resources = plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]
+            resources["requests"] = {
+                "cpu": str(4 * num_gpus),
+                "memory": f"{32 * num_gpus}Gi",
+            }
+            resources["limits"].update(cpu=str(20 * num_gpus), memory="96Gi")
+
+    if quota_mib is not None:
         # HAMi's webhook only handles Pods carrying this label.
         metadata = plugin["kubernetes"].setdefault("metadata", {})
         metadata.setdefault("labels", {})["vllm.ci/gpu-sharing"] = "hami"
@@ -500,11 +533,6 @@ def get_k8s_plugin(step: Step, image: str):
                 "value": "hami",
                 "effect": "NoSchedule",
             }
-        )
-        quota_mib = (
-            step.gpu_memory_mib
-            if isinstance(step, HamiMirrorStep)
-            else HAMI_GPUMEM_MIB[step.key]
         )
         container = pod_spec["containers"][0]
         container["resources"]["limits"]["nvidia.com/gpumem"] = quota_mib

@@ -282,3 +282,73 @@ def test_listed_step_without_a_gpu_count_is_a_one_gpu_share(fake_global_config):
     limits = plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"]
     assert limits == {"nvidia.com/gpu": 1, "nvidia.com/gpumem": 32768}
     assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S_HAMI
+
+
+@pytest.mark.parametrize(
+    ("key", "count", "quota_mib"),
+    [
+        ("fusion-e2e-tp2-quick-h100", 2, 32768),
+        ("distributed-compile-unit-tests-2xh100", 2, 8192),
+        ("kernels-deepgemm-test-h100", 1, 12288),
+        ("v1-attention-h100-mi300", None, 24576),
+        ("deepseek-v4-kernel-test-h100", 1, 12288),
+        ("kernels-minimax-reduce-rms-test-2-gpus", 2, 8192),
+    ],
+)
+def test_h100_hami_routing_and_pod(fake_global_config, key, count, quota_mib):
+    step = Step(label=key, key=key, device="h100", num_devices=count)
+    assert buildkite_step.get_agent_queue(step).value == "h100-k8s-hami"
+    k8s = k8s_plugin.get_k8s_plugin(step, "test")["kubernetes"]
+    assert k8s["metadata"]["labels"]["vllm.ci/gpu-sharing"] == "hami"
+    pod = k8s["podSpec"]
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated", "gpu": "on"}
+    assert pod["serviceAccountName"] == "h100-job"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["hostNetwork"] is False
+    assert pod["tolerations"] == [
+        {
+            "key": "nvidia.com/gpu",
+            "operator": "Equal",
+            "value": "hami",
+            "effect": "NoSchedule",
+        }
+    ]
+    container = pod["containers"][0]
+    resources = container["resources"]
+    assert resources["requests"]["cpu"] == ("8" if count == 2 else "4")
+    assert resources["limits"]["cpu"] == ("40" if count == 2 else "20")
+    assert resources["requests"]["memory"] == ("64Gi" if count == 2 else "32Gi")
+    assert resources["limits"]["memory"] == "96Gi"
+    assert resources["limits"]["nvidia.com/gpu"] == (count or 1)
+    assert resources["limits"]["nvidia.com/gpumem"] == quota_mib
+    assert {"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota_mib)} in container[
+        "env"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("key", "count"),
+    [
+        ("fusion-e2e-tp2-quick-h100", 1),
+        ("fusion-e2e-tp2-quick-h100", 4),
+        ("v1-attention-h100-mi300", 2),
+        ("v1-attention-h100-mi300-extra", 1),
+        ("kernels-fusedmoe-layer-test-2-h100s", 2),
+    ],
+)
+def test_other_h100_steps_keep_whole_cards(fake_global_config, key, count):
+    step = Step(label=key, key=key, device="h100", num_devices=count)
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.MITHRIL_H100
+    k8s = k8s_plugin.get_k8s_plugin(step, "test")["kubernetes"]
+    assert "metadata" not in k8s
+    assert k8s["podSpec"]["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+    assert k8s["podSpec"]["containers"][0]["resources"] == {
+        "limits": {"nvidia.com/gpu": count}
+    }
+
+
+def test_h100_quota_does_not_follow_a_key_to_b200(fake_global_config):
+    step = Step(label="Other GPU", key="v1-attention-h100-mi300", device="b200-k8s")
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S
+    pod = k8s_plugin.get_k8s_plugin(step, "test")["kubernetes"]["podSpec"]
+    assert pod["containers"][0]["resources"] == {"limits": {"nvidia.com/gpu": 1}}
