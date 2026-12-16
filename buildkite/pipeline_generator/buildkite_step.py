@@ -40,6 +40,7 @@ from plugin.k8s_plugin import get_k8s_plugin, uses_b200_hami
 from plugin.docker_plugin import DOCKER_CHECKOUT_MOUNT_PATH, get_docker_plugin
 from constants import AgentQueue, DeviceType
 from recorder_switches import fnrec_enabled, kernrec_amd_enabled, kernrec_enabled
+import jit_cache
 import runtime_shard
 from unblock_jobs import plain_label
 
@@ -415,8 +416,9 @@ def _get_step_plugin(step: Step):
         return get_k8s_plugin(step, get_image(use_cpu, xpu=use_xpu))
     elif step.device == DeviceType.ARM_CPU:
         return {"docker#v5.2.0": get_docker_plugin(step, get_image(True, True))}
-    else:
-        return {"docker#v5.2.0": get_docker_plugin(step, get_image(use_cpu, use_arm64))}
+    plugin = get_docker_plugin(step, get_image(use_cpu, use_arm64))
+    plugin["volumes"] += jit_cache.volumes(step)
+    return {"docker#v5.2.0": plugin}
 
 
 def get_agent_queue(step: Step):
@@ -1120,6 +1122,7 @@ def _get_setup_commands(step: Step, setup_profile: SetupProfile) -> List[str]:
         ]
         if _kernrec_applies(step):
             commands.append(_kernrec_setup_command())
+        commands += jit_cache.setup_commands(step)
         return commands
 
     if setup_profile == "amd":
@@ -1190,6 +1193,9 @@ def _prepare_commands(
                 commands.append(f"{{\n{prepared_command}\n}}")
             else:
                 commands.append(prepared_command)
+
+    if setup_profile == "nvidia":
+        commands += jit_cache.publish_commands(step)
 
     if setup_profile != "none" and _kernrec_applies(step, setup_profile):
         # After the step's own commands and before the exit, so the sidecar
