@@ -288,11 +288,11 @@ def test_listed_step_without_a_gpu_count_is_a_one_gpu_share(fake_global_config):
     ("key", "count", "quota_mib"),
     [
         ("fusion-e2e-tp2-quick-h100", 2, 32768),
-        ("distributed-compile-unit-tests-2xh100", 2, 8192),
+        ("distributed-compile-unit-tests-2xh100", 2, 4096),
         ("kernels-deepgemm-test-h100", 1, 12288),
         ("v1-attention-h100-mi300", None, 24576),
-        ("deepseek-v4-kernel-test-h100", 1, 12288),
-        ("kernels-minimax-reduce-rms-test-2-gpus", 2, 8192),
+        ("deepseek-v4-kernel-test-h100", 1, 8192),
+        ("kernels-minimax-reduce-rms-test-2-gpus", 2, 4096),
     ],
 )
 def test_h100_hami_routing_and_pod(fake_global_config, key, count, quota_mib):

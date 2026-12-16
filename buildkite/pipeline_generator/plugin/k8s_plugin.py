@@ -412,11 +412,11 @@ HAMI_GPUS = {
 # Per-device limits in MiB, keyed by the step and its tested GPU count.
 HAMI_GPUMEM_MIB_H100 = {
     ("fusion-e2e-tp2-quick-h100", 2): 32768,
-    ("distributed-compile-unit-tests-2xh100", 2): 8192,
+    ("distributed-compile-unit-tests-2xh100", 2): 4096,
     ("kernels-deepgemm-test-h100", 1): 12288,
     ("v1-attention-h100-mi300", 1): 24576,
-    ("deepseek-v4-kernel-test-h100", 1): 12288,
-    ("kernels-minimax-reduce-rms-test-2-gpus", 2): 8192,
+    ("deepseek-v4-kernel-test-h100", 1): 8192,
+    ("kernels-minimax-reduce-rms-test-2-gpus", 2): 4096,
 }
 
 
