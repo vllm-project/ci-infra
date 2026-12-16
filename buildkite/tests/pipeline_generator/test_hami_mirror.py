@@ -58,6 +58,32 @@ def test_mirror_preserves_source_and_uses_declared_quota(jobs, fake_global_confi
     }
 
 
+@pytest.mark.parametrize("skip_timeout", [False, True])
+def test_timeout_override_only_affects_mirror(jobs, fake_global_config, skip_timeout):
+    spec = {"label": "B300", "gpu_memory_mib": 8192, "skip_timeout": skip_timeout}
+    source, mirror = jobs(mirror={"b300": spec})
+    fake_global_config["run_all"] = True
+    groups = buildkite_step.convert_group_step_to_buildkite_step(
+        group_steps([source, mirror])
+    )
+    rendered = {
+        job.key: job.model_dump(exclude_none=True)
+        for group in groups
+        for job in group.steps
+    }
+    assert rendered[source.key]["timeout_in_minutes"] == 27
+    if skip_timeout:
+        assert "timeout_in_minutes" not in rendered[mirror.key]
+    else:
+        assert rendered[mirror.key]["timeout_in_minutes"] == 27
+
+
+def test_reject_non_boolean_timeout_flag(jobs):
+    spec = {"label": "B300", "gpu_memory_mib": 8192, "skip_timeout": "false"}
+    with pytest.raises(ValueError, match="skip_timeout"):
+        jobs(mirror={"b300": spec})
+
+
 def test_selection_and_retry(jobs, fake_global_config, monkeypatch):
     source, mirror = jobs(device="h100")
     image = source.model_copy(

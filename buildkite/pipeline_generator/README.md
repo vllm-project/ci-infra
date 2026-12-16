@@ -96,8 +96,11 @@ Add a `b300` entry beside any existing mirrors on a keyed, single-GPU
 
 On upstream vLLM non-PR `main` builds outside Torch nightly, this adds
 `b300-<original-key>` on `b300-k8s-hami`. The mirror follows the original
-job's selection, commands, dependencies and timeout. It runs without
-automatic sharding or selector recording. The original job and other
+job's selection, commands, dependencies and timeout by default. It runs
+without automatic sharding or selector recording. If the source timeout
+is sized for a single shard, set `skip_timeout: true` alongside
+`gpu_memory_mib` to omit `timeout_in_minutes` from this mirror. Pipeline
+and organization limits still apply. The original job and other
 mirrors keep their settings. Retry a mirror by its generated key with
 `VLLM_CI_ONLY_STEP_KEYS`. Remove the YAML entry to stop generating it.
 
