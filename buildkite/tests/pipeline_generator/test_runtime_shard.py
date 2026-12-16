@@ -1433,23 +1433,30 @@ def test_fetch_timings_success_resets_the_failure_count(monkeypatch):
     assert rs._timings_failures == 0
 
 
-def test_fetch_timings_hami_b200_falls_back_to_b200_k8s_on_404(monkeypatch):
+@pytest.mark.parametrize(
+    ("key", "queue", "fallback"),
+    [
+        ("v1-attention-b200", AgentQueue.B200_K8S_HAMI, "b200-k8s"),
+        ("v1-attention-h100-mi300", AgentQueue.H100_K8S_HAMI, "mithril-h100-pool"),
+    ],
+)
+def test_fetch_timings_hami_falls_back_on_404(monkeypatch, key, queue, fallback):
     calls = []
     missing = urllib.error.HTTPError("u", 404, "not found", {}, None)
 
     def urlopen(url, timeout):
         calls.append(url)
-        if "queue=b200-k8s-hami" in url:
+        if f"queue={queue.value}" in url:
             raise missing
         return _Response(json.dumps({"files": [{"path": "a.py", "medianMs": 100}]}).encode())
 
     monkeypatch.setattr(rs, "_timings_failures", 0)
     monkeypatch.setattr(rs.urllib.request, "urlopen", urlopen)
-    result = rs.fetch_timings("v1-attention-b200", AgentQueue.B200_K8S_HAMI)
+    result = rs.fetch_timings(key, queue)
     assert result == {"files": [{"path": "a.py", "medianMs": 100}]}
     assert len(calls) == 2
-    assert "queue=b200-k8s-hami" in calls[0]
-    assert "queue=b200-k8s&" in calls[1]
+    assert f"queue={queue.value}" in calls[0]
+    assert f"queue={fallback}&" in calls[1]
     assert rs._timings_failures == 0
 
 

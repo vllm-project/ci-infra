@@ -70,6 +70,7 @@ class AgentQueue(str, Enum):
     H200_35GB = "h200_35gb"
     B200 = "B200"
     B200_K8S = "b200-k8s"
+    H100_K8S_HAMI = "h100-k8s-hami"
     B200_K8S_HAMI = "b200-k8s-hami"
     B300_K8S_HAMI = "b300-k8s-hami"
     B300_8 = "b300-8"

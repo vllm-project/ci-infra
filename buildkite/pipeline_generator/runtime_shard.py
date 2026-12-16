@@ -58,6 +58,7 @@ TIMINGS_URL = "https://ci.vllm.ai/api/timings/latest"
 # keep their shard plan; once main passes on the HAMi queue, the primary read
 # returns 200 and plans from shared-run timings automatically.
 TIMINGS_FALLBACK_QUEUE: Dict[AgentQueue, AgentQueue] = {
+    AgentQueue.H100_K8S_HAMI: AgentQueue.MITHRIL_H100,
     AgentQueue.B200_K8S_HAMI: AgentQueue.B200_K8S,
 }
 # A first read can take over 15 s when the endpoint's cache is cold; the retry
