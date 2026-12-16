@@ -424,10 +424,20 @@ HAMI_GPUMEM_MIB_H100 = {
 
 
 def h100_hami_quota_mib(step: Step) -> Optional[int]:
-    """Return the quota only for the listed H100 configuration."""
+    """Return the quota only for the listed H100 configuration.
+
+    A step that gets no k8s plugin (``no_plugin``, multi-node or a ``:docker:``
+    label; see ``buildkite_step``) cannot carry the HAMi pod fields, so it keeps
+    its whole-card queue. An explicit zero GPU count is not a one-GPU share.
+    """
     if step.device != DeviceType.H100:
         return None
-    return HAMI_GPUMEM_MIB_H100.get((step.key, step.num_devices or 1))
+    if step.no_plugin or (step.num_nodes and step.num_nodes >= 2):
+        return None
+    if step.label.startswith(":docker:"):
+        return None
+    num_devices = 1 if step.num_devices is None else step.num_devices
+    return HAMI_GPUMEM_MIB_H100.get((step.key, num_devices))
 
 
 # Older PRs still run the memory-heavy FlexAttention and MXFP4 MoE tests.

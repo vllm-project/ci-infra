@@ -386,6 +386,27 @@ def test_other_h100_steps_keep_whole_cards(fake_global_config, key, count):
     }
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"num_devices": 0},
+        {"no_plugin": True},
+        {"num_devices": 1, "num_nodes": 2},
+        {"label": ":docker: build"},
+    ],
+    ids=["zero-gpus", "no-plugin", "two-nodes", "docker-label"],
+)
+def test_listed_h100_step_without_a_shared_pod_stays_off_the_shared_queue(
+    fake_global_config, fields
+):
+    # These configurations get no k8s plugin, or no GPU, so they cannot carry
+    # the HAMi limit, selector and toleration the shared queue relies on.
+    key = "v1-attention-h100-mi300"
+    step = Step(**{"label": key, "key": key, "device": "h100", **fields})
+    assert k8s_plugin.h100_hami_quota_mib(step) is None
+    assert buildkite_step.get_agent_queue(step) != AgentQueue.H100_K8S_HAMI
+
+
 def test_h100_quota_does_not_follow_a_key_to_b200(fake_global_config):
     step = Step(label="Other GPU", key="v1-attention-h100-mi300", device="b200-k8s")
     assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S
