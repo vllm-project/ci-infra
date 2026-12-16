@@ -327,9 +327,10 @@ def test_listed_step_without_a_gpu_count_is_a_one_gpu_share(fake_global_config):
         ("deepseek-v4-kernel-test-h100", 1, 12288),
         ("distributed-compile-unit-tests-2xh100", 2, 4096),
         ("kernels-minimax-reduce-rms-test-2-gpus", 2, 2048),
-        ("replayssm-e2e", 1, 39936),
-        ("replayssm-e2e-tp2", 2, 39936),
+        ("replayssm-e2e", 1, 19456),
+        ("replayssm-e2e-tp2", 2, 19456),
         ("kernels-fusedmoe-layer-test-2-h100s", 2, 13312),
+        ("deepseek-shardq-sequence-parallel", 2, 13312),
     ],
 )
 def test_h100_hami_routing_and_pod(fake_global_config, key, count, quota_mib):
@@ -371,7 +372,6 @@ def test_h100_hami_routing_and_pod(fake_global_config, key, count, quota_mib):
         ("v1-attention-h100-mi300", 2),
         ("v1-attention-h100-mi300-extra", 1),
         ("kernels-fusedmoe-layer-test-2-h100s", 1),
-        ("deepseek-shardq-sequence-parallel", 2),
         ("kv-offload-medium", 2),
     ],
 )
