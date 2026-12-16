@@ -125,6 +125,30 @@ run first-job-logs-in 0 '' ''
 KEEP_MARKER=1 run login-waiter-reuses 0 '' '' LOGIN_WAITER=1
 [[ $(calls aws) -eq 0 ]] || { echo "FAIL login-waiter-reuses: logged in again"; exit 1; }
 
+# The agent sets BUILDKITE_PLUGIN_DOCKER_IMAGE only after this hook, so jobs
+# pre-pull the image named from the commit. A torch-nightly run's steps use the
+# <commit>-torch-nightly tag, so that is the one to pre-pull.
+# A copy with its own lock directory, so a concurrent run never shares its done markers.
+sed "s#/tmp/docker-pull-locks#$tmp/locks#" "$tmp/environment" >"$tmp/environment-own-locks"
+prepulled() {
+    rm -rf "$tmp"/*.log "$tmp/locks"
+    # Unset first, so an inherited value cannot stand in for the case under test.
+    env -u TORCH_NIGHTLY -u BUILDKITE_PLUGIN_DOCKER_IMAGE "$@" \
+        PATH="$tmp/bin:$PATH" DOCKER_CONFIG="$tmp/docker" BUILDKITE_AGENT_NAME=host-1 BUILDKITE_JOB_ID=job-1 \
+        BUILDKITE_COMMIT=abc BUILDKITE_BRANCH="${BRANCH:-main}" bash "$tmp/environment-own-locks" >/dev/null 2>"$tmp/stderr" \
+        || { echo "FAIL prepulled $*: hook exited $?"; cat "$tmp/stderr"; exit 1; }
+    cat "$tmp/pull.log"
+}
+[[ $(prepulled TORCH_NIGHTLY=1) == 'pull <main-image>-torch-nightly' ]] || { echo "FAIL nightly-prepull: $(prepulled TORCH_NIGHTLY=1)"; exit 1; }
+printf 'PASS %s\n' nightly-prepull
+for other in TORCH_NIGHTLY=0 TORCH_NIGHTLY= UNRELATED=1; do
+    [[ $(prepulled "$other") == 'pull <main-image>' ]] || { echo "FAIL plain-prepull $other: $(prepulled "$other")"; exit 1; }
+done
+printf 'PASS %s\n' plain-prepull
+[[ $(BRANCH=agent/x prepulled TORCH_NIGHTLY=1) == 'pull <branch-image>-torch-nightly' ]] || { echo "FAIL branch-nightly-prepull: $(BRANCH=agent/x prepulled TORCH_NIGHTLY=1)"; exit 1; }
+[[ $(BRANCH=agent/x prepulled) == 'pull <branch-image>' ]] || { echo "FAIL branch-plain-prepull: $(BRANCH=agent/x prepulled)"; exit 1; }
+printf 'PASS %s\n' branch-prepull
+
 # A whole-GPU host (SLICES_PER_GPU=0) has no MIG slice to pin: it never lists
 # GPUs, whatever its agent is called, and the job gets every GPU through CDI.
 # It skips the pre-pull too: one agent has no stampede, and other pipelines on
