@@ -8,13 +8,13 @@ pipeline, from the vLLM checkout it runs in:
             path arguments walked with pytest's file patterns, less its
             --ignore options.
   timings   main's median time per file for the step (ci.vllm.ai), with
-            per-test medians for a file over one shard's budget, and its
+            per-test medians for files over TESTS_OVER_SECONDS, and its
             median setup per job.
   plan      whole files into the fewest shards that keep each job, setup and
-            tests, within the budget, largest file first (at most 10). A file
-            over the budget is split by test function, using its per-test
-            medians. When one test alone is over it, only as many shards as
-            finish no later.
+            tests, within the budget, largest file first (at most 10), then
+            tries finer splits of slow files by function or test case when
+            that reduces over-budget runtime, shard count, or imbalance. When
+            one test alone is over it, only as many shards as finish no later.
 
 The step is then emitted as its own job with `parallelism: N`. Every parallel
 job runs the step's commands unchanged; runtime_shard_plugin.py, loaded into
@@ -48,7 +48,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from constants import AgentQueue
 
@@ -81,6 +81,26 @@ _BALANCE_MIN_GAIN_SECONDS = 1.0
 # A step that needs more gets the best balance of this many shards it finds,
 # over the budget and flagged, rather than more jobs.
 MAX_NUMBER_OF_SHARDS = 10
+# Per-case timings are requested for files longer than this (5 min), so medium
+# straggler files can be split without fetching per-case lists for tiny files.
+TESTS_OVER_SECONDS = 300
+# For the same job count, a finer split must
+# cut the penalized slowest shard by at least this much to justify extra file
+# imports and shared fixture setup.
+FINE_MIN_GAIN_SECONDS = 30.0
+# Dropping a shard from an already under-budget step requires at least this
+# much headroom below the shard budget so variance does not push it over 20 min.
+SHARD_REDUCE_HEADROOM_SECONDS = 60.0
+# Bound the total delay from saving workers, even across successive splits.
+MAX_REDUCTION_DELAY_SECONDS = 90.0
+# Virtual cost per additional shard a split file spans, used to guard against
+# repeating module setup for small gains.
+SPLIT_EXTRA_SHARD_PENALTY_SECONDS = 55.0
+# Compressed byte cap for the serialized commands of a shard plan, leaving
+# headroom below Linux's 128 KiB per-environment-variable limit.
+MAX_PACKED_PLAN_BYTES = 96 * 1024
+# Limit how many files we try individually in a large suite.
+MAX_SPLIT_FILES = 4
 # A fallback plan (no timings) sizes shards to two thirds of the budget: its
 # split by file size is a guess, and its heaviest shard can run well over the
 # average. A step whose timeout fits in MAX_SHARD_SECONDS runs as one job.
@@ -348,7 +368,7 @@ def discover(command: str, cwd: str, root: str) -> Dict:
 
 def fetch_timings(step_key: str, queue: AgentQueue) -> Optional[Dict]:
     """Main's per-file medians for the step on `queue`, with per-test medians
-    for the files over one shard's budget; None if the endpoint has none or is
+    for files over TESTS_OVER_SECONDS; None if the endpoint has none or is
     down.
 
     A read that times out or fails gets one longer retry, and so does a 4xx
@@ -371,7 +391,7 @@ def fetch_timings(step_key: str, queue: AgentQueue) -> Optional[Dict]:
     query = {
         "stepKey": step_key,
         "queue": queue.value,
-        "testsOverMs": (MAX_SHARD_SECONDS - MAX_SETUP_SECONDS) * 1000,
+        "testsOverMs": TESTS_OVER_SECONDS * 1000,
     }
     url = TIMINGS_URL + "?" + urllib.parse.urlencode(query)
     for timeout_seconds in TIMINGS_TIMEOUTS_SECONDS:
@@ -428,11 +448,167 @@ def _mixed_within(
     return all(len(c) == 1 or load <= budget for c, load in zip(commands_of, loads))
 
 
+def _command_envelope(
+    planned_cmd: Dict,
+    args: List[str],
+    prefix: str,
+    position: int,
+    total_commands: int,
+    loads: List[float],
+) -> Dict:
+    """Attach the runtime metadata runtime_shard_plugin.py expects on a
+    planned command, including its least-loaded owner as fallback shard."""
+    runs = owners(planned_cmd)
+    # A test the plan doesn't name runs in the least-loaded shard that runs the
+    # command at all; that shard also collects the command's full inventory, a
+    # cost shard 0 shouldn't always pay. A fallback plan has no estimates: its
+    # first owner.
+    if runs and loads:
+        fallback = min(runs, key=lambda shard: round(loads[shard], 1))
+    else:
+        fallback = runs[0] if runs else 0
+    return {
+        **planned_cmd,
+        "args": args,
+        "prefix": prefix,
+        "label": f"Command ({position + 1}/{total_commands})",
+        "position": position,
+        "fallback": fallback,
+    }
+
+
+def _packed_env_bytes(
+    shard_count: int, envelope_commands: List[Dict], step_key: str
+) -> int:
+    """Compressed byte size of the RUNTIME_SHARD_PLAN environment variable."""
+    return len(
+        pack({"shards": shard_count, "commands": envelope_commands, "key": step_key})
+    )
+
+
+class _Plan(NamedTuple):
+    units: List[Tuple]
+    assigns: Dict
+    shard_of: List[int]
+    loads: List[float]
+    long_test: Optional[Dict] = None
+
+    def parts(self):
+        """Map each split file's parts to their actual destination shards."""
+        parts = {}
+        for (index, file, part, _), shard in zip(self.units, self.shard_of):
+            if part is not None:
+                parts.setdefault((index, file), {})[part] = shard
+        return parts
+
+    def extra_imports(self):
+        return sum(len(set(p.values())) - 1 for p in self.parts().values())
+
+    @property
+    def count(self):
+        return len(self.loads)
+
+    @property
+    def slowest(self):
+        return max(self.loads)
+
+
+def _place(
+    units, assigns, whole, max_number_of_shards, max_shard_seconds, all_timed
+) -> _Plan:
+    """Add jobs until the work fits, then trim around an indivisible long test."""
+    sizes = [unit[3] for unit in units]
+    most = min(max_number_of_shards, len(units))
+    count = min(max(1, math.ceil(sum(sizes) / max_shard_seconds)), most)
+    shard_of, loads = _least_loaded(sizes, count)
+    while max(loads) > max_shard_seconds and count < most:
+        if all_timed:
+            counts = Counter(shard_of)
+            if all(
+                load <= max_shard_seconds or counts[i] == 1
+                for i, load in enumerate(loads)
+            ):
+                break
+        count += 1
+        shard_of, loads = _least_loaded(sizes, count)
+
+    result = _Plan(units, assigns, shard_of, loads)
+    # An indivisible timed test can pin the finish time. Use fewer jobs
+    # only if they finish no later and mixed commands still fit.
+    longest = max(range(len(sizes)), key=sizes.__getitem__)
+    if whole[longest] and sizes[longest] > max_shard_seconds and all_timed:
+        result = result._replace(
+            long_test={"name": whole[longest], "seconds": sizes[longest]}
+        )
+        for fewer in range(1, count):
+            placement, trial = _least_loaded(sizes, fewer)
+            if max(trial) <= max(loads) and _mixed_within(
+                units, placement, trial, max_shard_seconds
+            ):
+                return result._replace(shard_of=placement, loads=trial)
+    return result
+
+
+def _prefer_finer(candidate: _Plan, best: _Plan, budget: float) -> bool:
+    """Allow fewer jobs with headroom or a faster finish after repeated setup."""
+    added = max(0, candidate.extra_imports() - best.extra_imports())
+    penalty = added * SPLIT_EXTRA_SHARD_PENALTY_SECONDS
+    gain = best.slowest - candidate.slowest
+    if best.slowest > budget:
+        if gain == 0:
+            return candidate.count < best.count and not added
+        return gain >= FINE_MIN_GAIN_SECONDS + penalty
+    if candidate.count != best.count:
+        # The first repeated import fits inside the usual setup reserve.
+        reserve = max(SHARD_REDUCE_HEADROOM_SECONDS, penalty)
+        return candidate.count < best.count and candidate.slowest <= budget - reserve
+    return gain >= FINE_MIN_GAIN_SECONDS + penalty
+
+
+def _compact_split(assign, owners):
+    """Represent intact functions once, reserving case IDs for split functions."""
+    by_function = {}
+    for nodeid, part in assign.items():
+        function = nodeid.split("[", 1)[0]
+        by_function.setdefault(function, {})[nodeid] = owners[part]
+    functions, cases = {}, {}
+    for function, targets in by_function.items():
+        shards = set(targets.values())
+        if len(shards) == 1:
+            functions[function] = shards.pop()
+        else:
+            cases.update(targets)
+    split = {"shards": sorted(set(owners.values()))}
+    if functions:
+        split["functions"] = functions
+    if cases:
+        split["cases"] = cases
+    return split
+
+
+def _commands_for(plan: _Plan, count: int):
+    planned = [{"files": {}, "split": {}} for _ in range(count)]
+    for (index, file, part, _), shard in zip(plan.units, plan.shard_of):
+        if part is None:
+            planned[index]["files"][file] = shard
+    for key, owners in plan.parts().items():
+        index, file = key
+        destinations = set(owners.values())
+        if len(destinations) == 1:
+            planned[index]["files"][file] = destinations.pop()
+        else:
+            planned[index]["split"][file] = _compact_split(plan.assigns[key], owners)
+    return planned
+
+
 def plan(
     commands: List[Dict],
     timings: Optional[Dict],
     max_shard_seconds: float = MAX_SHARD_SECONDS,
     max_number_of_shards: int = MAX_NUMBER_OF_SHARDS,
+    step_key: str = "",
+    prefix: str = "",
+    setup_count: int = 0,
 ) -> Optional[Dict]:
     """Assign one step's test files to shards.
 
@@ -443,21 +619,29 @@ def plan(
         timings: The timing endpoint's response for the step, or None.
         max_shard_seconds: Budget for one shard's job, setup and tests.
         max_number_of_shards: Upper bound on the number of shards.
+        step_key: Step key included in the RUNTIME_SHARD_PLAN size check.
+        prefix: Relative working_dir prefix included in the size check.
+        setup_count: Number of leading setup commands, used to compute each
+            pytest command's position and label for the size check.
 
     Returns:
         None when main has no timing for any of the step's files: a split
         would be a guess. Otherwise "shards", the number of shards (1 if the
         step fits in one job), "estimates" per shard in seconds, and per
-        command the shard of each of its "files" and, for each file split by
-        test, "split": the shard of each part and the part of each test main
-        has timed. "setupSeconds" is main's setup per job; "estimates"
-        leave it out. The rest are counts and flagged files.
+        command the shard of each of its "files" and, for each split file,
+        "split": its sorted "shards", intact "functions" -> shard, and
+        cracked "cases" -> shard. "setupSeconds" is main's setup per job;
+        "estimates" leave it out. The rest are counts and flagged files.
 
     """
     setup_seconds = (timings or {}).get("setupMs", 0) / 1000
+    # A new reduction must leave room for the entire observed setup, even
+    # when the existing placement policy caps its charge for slow setup.
+    reduction_limit = max_shard_seconds - setup_seconds - SHARD_REDUCE_HEADROOM_SECONDS
     # From here on, the budget is the shard's test time.
     max_shard_seconds -= min(setup_seconds, MAX_SETUP_SECONDS)
     file_seconds = {}  # (preview, file) -> seconds on main
+    scaled = set()  # adjusted case times cannot prove a single test runs long
     file_tests = {}  # (preview, file) -> {nodeid: seconds on main}
     previews: Dict[str, List[str]] = {}  # file -> previews main ran it under
     for timing in (timings or {}).get("files", []):
@@ -465,9 +649,19 @@ def plan(
         file_seconds[key] = timing["observedMs"] / 1000
         previews.setdefault(timing["file"], []).append(timing["command"])
         if timing.get("tests"):
-            file_tests[key] = {
+            tests = {
                 t["nodeid"]: t["observedMs"] / 1000 for t in timing["tests"]
             }
+
+            # Missing case timings must not make a split look cheaper.
+            # Preserve the file's observed duration as a lower bound.
+            total = sum(tests.values())
+            if total:
+                if total < file_seconds[key]:
+                    scaled.add(key)
+                    for nodeid in tests:
+                        tests[nodeid] *= file_seconds[key] / total
+                file_tests[key] = tests
 
     commands_per_file = Counter(file for entry in commands for file in entry["files"])
     legacy_previews = Counter(_legacy_preview(entry["command"]) for entry in commands)
@@ -517,25 +711,27 @@ def plan(
     unknown_seconds = max(MIN_UNKNOWN_FILE_SECONDS, statistics.median(known))
 
     unknown_files, filtered_unknown_files = [], []
-    filtered = [_picks_tests(entry["command"]) for entry in commands]
+    filtered: Dict[int, bool] = {}
     seconds_of = {}
     for (index, file), key in keys.items():
         if key is not None:
             seconds_of[(index, file)] = file_seconds[key]
-        elif filtered[index]:
-            seconds_of[(index, file)] = MIN_UNKNOWN_FILE_SECONDS
-            filtered_unknown_files.append(file)
         else:
-            seconds_of[(index, file)] = unknown_seconds
-            unknown_files.append(file)
+            if index not in filtered:
+                filtered[index] = _picks_tests(commands[index]["command"])
+            if filtered[index]:
+                seconds_of[(index, file)] = MIN_UNKNOWN_FILE_SECONDS
+                filtered_unknown_files.append(file)
+            else:
+                seconds_of[(index, file)] = unknown_seconds
+                unknown_files.append(file)
 
     # Only main's timing under this command's own label can justify trimming
     # shards (below); a file-only match, or a label two of the step's commands
     # share, is still an estimate.
     labels = [command_preview(entry["command"]) for entry in commands]
     exact = {
-        (index, file): len(set(labels)) == len(labels)
-        and key == (labels[index], file)
+        (index, file): len(set(labels)) == len(labels) and key == (labels[index], file)
         for (index, file), key in keys.items()
     }
 
@@ -543,7 +739,9 @@ def plan(
         part_seconds: float,
         fit: bool = False,
         split_over: Optional[float] = None,
-    ) -> Tuple:
+        fine_files: Tuple = (),
+        by_case: bool = False,
+    ) -> _Plan:
         """Cut each file over the threshold into parts of about `part_seconds`,
         each within it if `fit`, then pack the units into the fewest shards
         within the budget."""
@@ -552,13 +750,14 @@ def plan(
         units = []  # (command index, file, part or None, seconds)
         whole = []  # per unit: its name if main timed it exactly and it can't be cut
         assigns: Dict[Tuple[int, str], Dict[str, int]] = {}
-        oversized = []
+
         for (index, file), key in keys.items():
             seconds = seconds_of[(index, file)]
             tests = file_tests.get(key) if key is not None else None
             selected = file in commands[index]["selected"]
+            fine = (index, file) in fine_files
             if (
-                seconds <= threshold
+                (not fine and seconds <= threshold)
                 or not tests
                 or (selected and not exact[(index, file)])
             ):
@@ -567,7 +766,7 @@ def plan(
                 continue
             # By test function, its parametrized cases together: they share
             # setup (a model, compiled kernels) that main paid once, in the
-            # first case. A function over the budget alone is cut by case.
+            # first case. Try smaller case splits only in the final pass.
             functions: Dict[str, float] = {}
             for nodeid, test_seconds in tests.items():
                 function = nodeid.split("[")[0]
@@ -576,23 +775,31 @@ def plan(
             group_of = {}
             for nodeid, test_seconds in tests.items():
                 function = nodeid.split("[")[0]
-                group = nodeid if functions[function] > max_shard_seconds else function
+                cut = functions[function] > max_shard_seconds or (fine and by_case)
+                group = nodeid if cut else function
                 group_of[nodeid] = group
                 groups[group] = groups.get(group, 0.0) + test_seconds
             names = sorted(groups)
-            parts = math.ceil(seconds / part_seconds)
+            # Fine splits enter the global packing individually. Otherwise keep
+            # the original per-file groups as a conservative starting plan.
+            parts = len(names) if fine else math.ceil(seconds / part_seconds)
             if fit:
                 # Long groups can't share a part even when their total divides
                 # evenly: groups over half a part need one each.
                 halves = sum(1 for n in names if groups[n] > part_seconds / 2)
                 parts = max(parts, halves)
             parts = min(len(names), parts)
-            if parts <= 1 and seconds <= max_shard_seconds:
+            measured = exact[(index, file)] and key not in scaled
+            if parts == 1:
                 units.append((index, file, None, seconds))
-                whole.append(file if exact[(index, file)] else None)
+                name = next(iter(tests)) if len(tests) == 1 else None
+                whole.append(name if measured else None)
                 continue
-            oversized.append(file)
-            part_of, part_loads = _least_loaded([groups[n] for n in names], parts)
+            if fine:
+                part_of = list(range(parts))
+                part_loads = [groups[n] for n in names]
+            else:
+                part_of, part_loads = _least_loaded([groups[n] for n in names], parts)
             # A part over the budget fits no shard: cut finer while one holds
             # several groups. A group over the budget alone can't be cut.
             while fit:
@@ -608,114 +815,127 @@ def plan(
             assigns[(index, file)] = {
                 nodeid: part_of_group[group_of[nodeid]] for nodeid in tests
             }
+            alone = {}
+            for name, part in zip(names, part_of):
+                alone[part] = name if part not in alone else None
             for part, load in enumerate(part_loads):
                 units.append((index, file, part, load))
-                alone = part_of.count(part) == 1
-                name = names[part_of.index(part)] if alone else None
-                whole.append(name if exact[(index, file)] else None)
+                name = alone.get(part)
+                whole.append(name if measured else None)
 
-        sizes = [unit[3] for unit in units]
-        most = min(max_number_of_shards, len(units))
-        count = min(max(1, math.ceil(sum(sizes) / max_shard_seconds)), most)
-        shard_of, loads = _least_loaded(sizes, count)
-        while max(loads) > max_shard_seconds and count < most:
-            count += 1
-            shard_of, loads = _least_loaded(sizes, count)
-        return units, assigns, oversized, count, shard_of, loads, whole
-
-    def trim(packed: Tuple) -> Tuple:
-        """One timed test over the budget sets the step's time whatever the
-        count: the fewest shards that are no slower save the jobs the rest
-        would cost. A shard of several commands keeps to the budget, as
-        packing does: it pays pytest's startup per command, which main's
-        timings leave out."""
-        (
-            p_units,
-            p_assigns,
-            p_oversized,
-            p_count,
-            p_shard_of,
-            p_loads,
-            p_whole,
-        ) = packed
-        sizes = [unit[3] for unit in p_units]
-        longest = max(range(len(sizes)), key=lambda u: sizes[u])
-        p_long_test = None
-        # A guessed file could outgrow the space left by tighter packing.
-        if (
-            p_whole[longest]
-            and sizes[longest] > max_shard_seconds
-            and not unknown_files
-            and not filtered_unknown_files
-        ):
-            p_long_test = {"name": p_whole[longest], "seconds": sizes[longest]}
-            slowest = max(p_loads)
-            for fewer in range(1, p_count):
-                fewer_shard_of, fewer_loads = _least_loaded(sizes, fewer)
-                mixed = _mixed_within(
-                    p_units, fewer_shard_of, fewer_loads, max_shard_seconds
-                )
-                if max(fewer_loads) <= slowest and mixed:
-                    p_count, p_shard_of, p_loads = fewer, fewer_shard_of, fewer_loads
-                    break
-        return (
-            p_units,
-            p_assigns,
-            p_oversized,
-            p_count,
-            p_shard_of,
-            p_loads,
-            p_whole,
-            p_long_test,
+        return _place(
+            units,
+            assigns,
+            whole,
+            max_number_of_shards,
+            max_shard_seconds,
+            not unknown_files and not filtered_unknown_files,
         )
 
-    base = pack(max_shard_seconds, fit=True)
-    # Finer parts can outnumber the most shards and double up; keep the
-    # coarser cut when its slowest shard is shorter.
-    uncut = pack(max_shard_seconds)
-    if max(uncut[5]) < max(base[5]):
-        base = uncut
-    # Over the budget at the most shards, budget-sized parts can outnumber
-    # the shards and double up. Parts of an even share of the most shards may
-    # balance better; keep whichever plan's slowest shard is shorter.
+    def fits(candidate):
+        even_share = max(1, sum(candidate.loads) / candidate.count)
+        for key, parts in candidate.parts().items():
+            shards = set(parts.values())
+            seconds = seconds_of[key]
+            if (
+                seconds <= max_shard_seconds
+                and len(shards) > math.ceil(seconds / even_share) + 1
+            ):
+                return False
+        if not candidate.assigns:
+            return True
+        planned = _commands_for(candidate, len(commands))
+        envelopes = [
+            _command_envelope(
+                cmd,
+                args[i],
+                prefix,
+                setup_count + i,
+                setup_count + len(commands),
+                candidate.loads,
+            )
+            for i, cmd in enumerate(planned)
+        ]
+        return (
+            _packed_env_bytes(candidate.count, envelopes, step_key)
+            <= MAX_PACKED_PLAN_BYTES
+        )
+
+    args = [env_and_words(entry["command"])[1][1:] for entry in commands]
+
+    # Try the original per-file cuts first. If the fastest cannot be
+    # represented safely, keep the next valid cut before falling back.
+    cuts = [pack(max_shard_seconds, fit=True), pack(max_shard_seconds)]
     share = sum(seconds_of.values()) / max_number_of_shards
     if share > max_shard_seconds:
-        coarser = pack(share)
-        if max(coarser[5]) < max(base[5]):
-            base = coarser
+        cuts.append(pack(share))
+    for best in sorted(cuts, key=lambda cut: cut.slowest):
+        if fits(best):
+            break
+    else:
+        best = pack(max_shard_seconds, split_over=math.inf)
 
-    best = trim(base)
-
-    # When a step already uses multiple shards, a large file that fits under
-    # max_shard_seconds (or an oversized file cut only to max_shard_seconds)
-    # can still leave one shard well above the even share. Try cutting files
-    # that already have per-test timings down to the even share (and finer
-    # shares for tighter packing), comparing final post-trim plans so we never
-    # add shards and only accept a candidate that strictly cuts the slowest
-    # shard.
-    if best[3] > 1 and file_tests and math.isfinite(_BALANCE_MIN_GAIN_SECONDS):
-        total_seconds = sum(seconds_of.values())
-        even_share = total_seconds / best[3]
+    # Keep the original balance policy for files above the old timing cutoff.
+    # Smaller files must justify their extra imports in the fine pass below.
+    old_cutoff = MAX_SHARD_SECONDS - MAX_SETUP_SECONDS
+    if best.count > 1 and file_tests and math.isfinite(_BALANCE_MIN_GAIN_SECONDS):
+        even_share = sum(seconds_of.values()) / best.count
         for target in (even_share, even_share / 2, even_share / 3):
             if target <= 0 or target >= max_shard_seconds:
                 continue
-            candidate = trim(pack(target, split_over=even_share))
-            if candidate[3] > best[3]:
-                continue
-            if max(candidate[5]) < max(best[5]) - _BALANCE_MIN_GAIN_SECONDS:
+            candidate = pack(target, split_over=max(even_share, old_cutoff))
+            if (
+                candidate.count <= best.count
+                and candidate.slowest < best.slowest - _BALANCE_MIN_GAIN_SECONDS
+                and fits(candidate)
+            ):
                 best = candidate
 
-    units, assigns, oversized, count, shard_of, loads, whole, long_test = best
+    # Try the largest files separately, then the oversized ones together.
+    # Every candidate competes with a plan we can already run.
+    if (best.count > 1 or best.slowest > max_shard_seconds) and file_tests:
+        eligible = sorted(
+            (
+                k
+                for k, timing in keys.items()
+                if timing in file_tests and len(file_tests[timing]) > 1
+            ),
+            key=seconds_of.__getitem__,
+            reverse=True,
+        )[:MAX_SPLIT_FILES]
+        large = [key for key in eligible if seconds_of[key] > max_shard_seconds]
+        trials = [[key] for key in eligible]
+        if len(large) > 1:
+            trials.append(large)
+        for group in trials:
+            for by_case in (False, True):
+                candidate = pack(
+                    max_shard_seconds, fine_files=tuple(group), by_case=by_case
+                )
+                # Never accumulate the delay allowance across several cuts.
+                reduction_limit = min(
+                    reduction_limit, best.slowest + MAX_REDUCTION_DELAY_SECONDS
+                )
+                if (
+                    best.slowest <= max_shard_seconds
+                    and candidate.count < best.count
+                    and candidate.slowest > reduction_limit
+                ):
+                    # The finer split may still finish earlier on the same workers.
+                    sizes = [unit[3] for unit in candidate.units]
+                    placement, loads = _least_loaded(sizes, best.count)
+                    if not all(loads):  # No work for one of the retained jobs.
+                        continue
+                    candidate = candidate._replace(shard_of=placement, loads=loads)
+                if _prefer_finer(candidate, best, max_shard_seconds) and fits(
+                    candidate
+                ):
+                    best = candidate
 
-    planned: List[Dict] = [{"files": {}, "split": {}} for _ in commands]
-    for (index, file, part, _), shard in zip(units, shard_of):
-        if part is None:
-            planned[index]["files"][file] = shard
-            continue
-        split = planned[index]["split"].setdefault(
-            file, {"shards": {}, "assign": assigns[(index, file)]}
-        )
-        split["shards"][str(part)] = shard
+    planned = _commands_for(best, len(commands))
+    oversized = [file for cmd in planned for file in cmd["split"]]
+    count, loads, long_test = best.count, best.loads, best.long_test
+    units, shard_of = best.units, best.shard_of
     return {
         "shards": count,
         "estimates": [round(load, 1) for load in loads],
@@ -954,7 +1174,15 @@ def plan_step(
             raise ValueError("no test files found")
         _timings_error = ""  # a stubbed fetch_timings leaves it alone
         timings = fetch_timings(step_key, queue)
-        result = plan(discovered, timings)
+        prefix = os.path.relpath(cwd, root).replace(os.sep, "/")
+        prefix = "" if prefix == "." else prefix + "/"
+        result = plan(
+            discovered,
+            timings,
+            step_key=step_key,
+            prefix=prefix,
+            setup_count=len(setup),
+        )
         if result is None:
             reason = (
                 _timings_error
@@ -971,26 +1199,28 @@ def plan_step(
             else:
                 reason += "; no timeout_in_minutes to size a fallback plan"
         if result is not None:
-            prefix = os.path.relpath(cwd, root).replace(os.sep, "/")
-            prefix = "" if prefix == "." else prefix + "/"
-            for index, (entry, planned) in enumerate(
-                zip(discovered, result["commands"])
-            ):
-                _, words = env_and_words(entry["command"])
-                position = len(setup) + index
-                planned["args"] = words[1:]
-                planned["prefix"] = prefix
-                planned["label"] = f"Command ({position + 1}/{len(commands)})"
-                planned["position"] = position
-                # A test the plan doesn't name runs in the least-loaded shard
-                # that runs the command at all; that shard also collects the
-                # command's full inventory, a cost shard 0 shouldn't always pay.
-                # A fallback plan has no estimates: its first owner.
-                runs = owners(planned)
-                estimates = result["estimates"]
-                planned["fallback"] = (
-                    min(runs, key=estimates.__getitem__) if estimates else runs[0]
+            result["commands"] = [
+                _command_envelope(
+                    planned,
+                    env_and_words(entry["command"])[1][1:],
+                    prefix,
+                    len(setup) + index,
+                    len(commands),
+                    result["estimates"],
                 )
+                for index, (entry, planned) in enumerate(
+                    zip(discovered, result["commands"])
+                )
+            ]
+            if result["shards"] >= 2:
+                env_bytes = _packed_env_bytes(
+                    result["shards"], result["commands"], step_key
+                )
+                if env_bytes > MAX_PACKED_PLAN_BYTES:
+                    raise ValueError(
+                        f"packed shard plan is {env_bytes} bytes, over the "
+                        f"{MAX_PACKED_PLAN_BYTES}-byte limit"
+                    )
     except Exception as error:  # never block the step on its sharding
         result, reason = None, str(error)
     return result, summary(step_key, result, reason)
@@ -1000,7 +1230,7 @@ def owners(planned: Dict) -> List[int]:
     """The shards that run any of a planned command's tests."""
     shards = set(planned["files"].values())
     for split in planned["split"].values():
-        shards.update(split["shards"].values())
+        shards.update(split["shards"])
     return sorted(shards)
 
 
