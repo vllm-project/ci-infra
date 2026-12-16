@@ -1,5 +1,6 @@
 import copy
 import subprocess
+from typing import Optional
 
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
@@ -419,7 +420,7 @@ HAMI_GPUMEM_MIB_H100 = {
 }
 
 
-def h100_hami_quota_mib(step: Step) -> int | None:
+def h100_hami_quota_mib(step: Step) -> Optional[int]:
     """Return the quota only for the listed H100 configuration."""
     if step.device != DeviceType.H100:
         return None
