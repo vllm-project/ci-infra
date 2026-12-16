@@ -42,6 +42,7 @@ def applies(step: Step) -> bool:
         step.device in DEVICES
         and not step.no_plugin
         and not step.label.startswith(":docker:")
+        and not (step.num_nodes and step.num_nodes >= 2)
         and os.getenv(JIT_CACHE_ENV_VAR, "on") != "off"
         # A warm cache skips tracing and compiler passes the recorder must see.
         and not fnrec_enabled()

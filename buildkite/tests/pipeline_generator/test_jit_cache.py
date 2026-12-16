@@ -20,7 +20,7 @@ pytestmark = pytest.mark.usefixtures("fake_global_config")
 JOB = jit_cache_job.__file__
 
 
-def _step(device="h200_35gb"):
+def _step(device="h200_35gb", num_nodes=None):
     return Step(
         label=":nvidia: (H200 MIG 35GB) Quantization",
         key="quantization",
@@ -28,6 +28,7 @@ def _step(device="h200_35gb"):
         commands=["pytest -v -s quantization"],
         device=device,
         num_devices=1,
+        num_nodes=num_nodes,
         working_dir="tests",
     )
 
@@ -42,7 +43,7 @@ def _render(step, branch, monkeypatch):
 def _volumes(rendered):
     return [
         v
-        for p in rendered.plugins
+        for p in rendered.plugins or []
         for c in p.values()
         if isinstance(c, dict)
         for v in c.get("volumes", [])
@@ -79,6 +80,7 @@ def test_main_publishes_only_when_no_command_failed(status, publishes):
 def test_other_queues_off_switch_and_fnrec_builds_are_untouched(device, monkeypatch):
     for step, env, fnrec in (
         (_step(device), "on", ""),
+        (_step(num_nodes=2), "on", ""),
         (_step(), "off", ""),
         (_step(), "on", "1"),
     ):
