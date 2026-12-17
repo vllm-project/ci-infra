@@ -420,6 +420,7 @@ HAMI_GPUMEM_MIB_H100 = {
     ("replayssm-e2e", 1): 24576,
     ("replayssm-e2e-tp2", 2): 19456,
     ("kernels-fusedmoe-layer-test-2-h100s", 2): 13312,
+    ("deepseek-shardq-sequence-parallel", 2): 13312,
 }
 
 
