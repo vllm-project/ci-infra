@@ -1,4 +1,5 @@
 import copy
+import functools
 import subprocess
 from typing import Optional
 
@@ -417,11 +418,38 @@ HAMI_GPUMEM_MIB_H100 = {
     ("deepseek-v4-kernel-test-h100", 1): 12288,
     ("distributed-compile-unit-tests-2xh100", 2): 4096,
     ("kernels-minimax-reduce-rms-test-2-gpus", 2): 2048,
-    ("replayssm-e2e", 1): 24576,
-    ("replayssm-e2e-tp2", 2): 19456,
+    ("replayssm-e2e", 1): 26624,
+    ("replayssm-e2e-tp2", 2): 24576,
     ("kernels-fusedmoe-layer-test-2-h100s", 2): 13312,
     ("deepseek-shardq-sequence-parallel", 2): 13312,
 }
+
+# Older PRs, release branches and bisects lack these test-memory fixes and
+# would fail at collection (ReplaySSM 40 GB gate) or startup (ShardQ
+# 0.1 * 13 GiB KV cache). Retire each entry once builds no longer target
+# pre-fix checkouts.
+_REPLAYSSM_MEMORY_GATE_FIX = "45fe6b1aba65b357fa2b920860aee1ac323965f3"  # vllm#74976
+_SHARDQ_FIXED_KV_CACHE_FIX = "52ba6222983c6400ad8c3374dd4c8dc17b88e116"  # vllm#74977
+_H100_REQUIRED_COMMITS = {
+    "replayssm-e2e": _REPLAYSSM_MEMORY_GATE_FIX,
+    "replayssm-e2e-tp2": _REPLAYSSM_MEMORY_GATE_FIX,
+    "deepseek-shardq-sequence-parallel": _SHARDQ_FIXED_KV_CACHE_FIX,
+}
+
+
+@functools.lru_cache(maxsize=None)
+def _head_includes_commit(commit: str) -> bool:
+    try:
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+            check=True,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # Missing or shallow history cannot establish that the fix is present.
+        return False
+    return True
 
 
 def h100_hami_quota_mib(step: Step) -> Optional[int]:
@@ -430,6 +458,8 @@ def h100_hami_quota_mib(step: Step) -> Optional[int]:
     A step that gets no k8s plugin (``no_plugin``, multi-node or a ``:docker:``
     label; see ``buildkite_step``) cannot carry the HAMi pod fields, so it keeps
     its whole-card queue. An explicit zero GPU count is not a one-GPU share.
+    Steps whose quota relies on a vLLM test fix keep whole cards on checkouts
+    that do not include that commit.
     """
     if step.device != DeviceType.H100:
         return None
@@ -438,7 +468,13 @@ def h100_hami_quota_mib(step: Step) -> Optional[int]:
     if step.label.startswith(":docker:"):
         return None
     num_devices = 1 if step.num_devices is None else step.num_devices
-    return HAMI_GPUMEM_MIB_H100.get((step.key, num_devices))
+    quota_mib = HAMI_GPUMEM_MIB_H100.get((step.key, num_devices))
+    if quota_mib is None:
+        return None
+    required_commit = _H100_REQUIRED_COMMITS.get(step.key)
+    if required_commit is not None and not _head_includes_commit(required_commit):
+        return None
+    return quota_mib
 
 
 # Older PRs still run the memory-heavy FlexAttention and MXFP4 MoE tests.
@@ -451,17 +487,10 @@ _PRE_FIX_KERNEL_QUOTAS_MIB = {
 
 
 def _b200_hami_quota_mib(key: str) -> int:
-    if key in _PRE_FIX_KERNEL_QUOTAS_MIB:
-        try:
-            subprocess.run(
-                ["git", "merge-base", "--is-ancestor", _KERNEL_TEST_MEMORY_FIX, "HEAD"],
-                check=True,
-                capture_output=True,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            # Missing or shallow history cannot establish that the fix is present.
-            return _PRE_FIX_KERNEL_QUOTAS_MIB[key]
+    if key in _PRE_FIX_KERNEL_QUOTAS_MIB and not _head_includes_commit(
+        _KERNEL_TEST_MEMORY_FIX
+    ):
+        return _PRE_FIX_KERNEL_QUOTAS_MIB[key]
     return HAMI_GPUMEM_MIB[key]
 
 
