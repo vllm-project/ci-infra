@@ -316,3 +316,201 @@ def test_listed_step_without_a_gpu_count_is_a_one_gpu_share(fake_global_config):
     limits = plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"]
     assert limits == {"nvidia.com/gpu": 1, "nvidia.com/gpumem": 24576}
     assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S_HAMI
+
+
+@pytest.mark.parametrize(
+    ("key", "count", "quota_mib"),
+    [
+        ("v1-attention-h100-mi300", None, 10240),
+        ("fusion-e2e-tp2-quick-h100", 2, 19456),
+        ("kernels-deepgemm-test-h100", 1, 19456),
+        ("deepseek-v4-kernel-test-h100", 1, 12288),
+        ("distributed-compile-unit-tests-2xh100", 2, 4096),
+        ("kernels-minimax-reduce-rms-test-2-gpus", 2, 2048),
+        ("replayssm-e2e", 1, 26624),
+        ("replayssm-e2e-tp2", 2, 24576),
+        ("kernels-fusedmoe-layer-test-2-h100s", 2, 13312),
+        ("deepseek-shardq-sequence-parallel", 2, 13312),
+    ],
+)
+def test_h100_hami_routing_and_pod(fake_global_config, key, count, quota_mib):
+    step = Step(label=key, key=key, device="h100", num_devices=count)
+    with patch("plugin.k8s_plugin.subprocess.run") as git:
+        queue = buildkite_step.get_agent_queue(step)
+        k8s = k8s_plugin.get_k8s_plugin(step, "test")["kubernetes"]
+    assert queue.value == "h100-k8s-hami"
+    expected_commit = k8s_plugin._H100_REQUIRED_COMMITS.get(key)
+    if expected_commit is not None:
+        git.assert_called_once_with(
+            ["git", "merge-base", "--is-ancestor", expected_commit, "HEAD"],
+            check=True,
+            capture_output=True,
+            timeout=5,
+        )
+    else:
+        git.assert_not_called()
+    assert k8s["metadata"]["labels"]["vllm.ci/gpu-sharing"] == "hami"
+    pod = k8s["podSpec"]
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated", "gpu": "on"}
+    assert pod["serviceAccountName"] == "h100-job"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["hostNetwork"] is False
+    assert pod["tolerations"] == [
+        {
+            "key": "nvidia.com/gpu",
+            "operator": "Equal",
+            "value": "hami",
+            "effect": "NoSchedule",
+        }
+    ]
+    container = pod["containers"][0]
+    resources = container["resources"]
+    assert resources["requests"]["cpu"] == ("8" if count == 2 else "4")
+    assert resources["limits"]["cpu"] == ("40" if count == 2 else "20")
+    assert resources["requests"]["memory"] == ("64Gi" if count == 2 else "32Gi")
+    assert resources["limits"]["memory"] == "96Gi"
+    assert resources["limits"]["nvidia.com/gpu"] == (count or 1)
+    assert resources["limits"]["nvidia.com/gpumem"] == quota_mib
+    assert {"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota_mib)} in container[
+        "env"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("key", "count", "required_commit"),
+    [
+        ("replayssm-e2e", 1, "45fe6b1aba65b357fa2b920860aee1ac323965f3"),
+        ("replayssm-e2e-tp2", 2, "45fe6b1aba65b357fa2b920860aee1ac323965f3"),
+        (
+            "deepseek-shardq-sequence-parallel",
+            2,
+            "52ba6222983c6400ad8c3374dd4c8dc17b88e116",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "git_error",
+    [
+        subprocess.CalledProcessError(1, "git"),
+        subprocess.CalledProcessError(128, "git"),
+        subprocess.TimeoutExpired("git", 5),
+        FileNotFoundError("git"),
+    ],
+    ids=["older-pr", "unknown-commit", "git-timeout", "missing-git"],
+)
+def test_h100_guarded_steps_keep_whole_cards_without_vllm_fix(
+    fake_global_config, key, count, required_commit, git_error
+):
+    step = Step(label=key, key=key, device="h100", num_devices=count)
+    with patch("plugin.k8s_plugin.subprocess.run", side_effect=git_error) as git:
+        assert buildkite_step.get_agent_queue(step) == AgentQueue.MITHRIL_H100
+        k8s = k8s_plugin.get_k8s_plugin(step, "test")["kubernetes"]
+    git.assert_called_once_with(
+        ["git", "merge-base", "--is-ancestor", required_commit, "HEAD"],
+        check=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert "metadata" not in k8s
+    assert k8s["podSpec"]["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+    assert "tolerations" not in k8s["podSpec"]
+    assert k8s["podSpec"]["containers"][0]["resources"] == {
+        "limits": {"nvidia.com/gpu": count}
+    }
+
+
+@pytest.mark.parametrize(
+    ("side_effect", "expect_shared"),
+    [
+        (
+            [
+                subprocess.TimeoutExpired("git", 5),
+                subprocess.CompletedProcess("git", 0),
+            ],
+            False,
+        ),
+        (
+            [
+                subprocess.CompletedProcess("git", 0),
+                subprocess.TimeoutExpired("git", 5),
+            ],
+            True,
+        ),
+    ],
+    ids=["timeout-then-ok", "ok-then-timeout"],
+)
+def test_h100_guard_stays_consistent_across_queue_pod_and_sharding(
+    fake_global_config, side_effect, expect_shared
+):
+    step = Step(label="ReplaySSM", key="replayssm-e2e", device="h100", num_devices=1)
+    with patch("plugin.k8s_plugin.subprocess.run", side_effect=side_effect) as git:
+        queue = buildkite_step.get_agent_queue(step)
+        k8s = k8s_plugin.get_k8s_plugin(step, "test")["kubernetes"]
+        sharding_queue = buildkite_step.get_agent_queue(step)
+
+    git.assert_called_once()
+    assert sharding_queue == queue
+    if expect_shared:
+        assert queue == AgentQueue.H100_K8S_HAMI
+        assert k8s["metadata"]["labels"]["vllm.ci/gpu-sharing"] == "hami"
+        assert (
+            k8s["podSpec"]["containers"][0]["resources"]["limits"]["nvidia.com/gpumem"]
+            == 26624
+        )
+    else:
+        assert queue == AgentQueue.MITHRIL_H100
+        assert "metadata" not in k8s
+        assert (
+            "nvidia.com/gpumem"
+            not in k8s["podSpec"]["containers"][0]["resources"]["limits"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("key", "count"),
+    [
+        ("fusion-e2e-tp2-quick-h100", 1),
+        ("fusion-e2e-tp2-quick-h100", 4),
+        ("v1-attention-h100-mi300", 2),
+        ("v1-attention-h100-mi300-extra", 1),
+        ("kernels-fusedmoe-layer-test-2-h100s", 1),
+        ("kv-offload-medium", 2),
+    ],
+)
+def test_other_h100_steps_keep_whole_cards(fake_global_config, key, count):
+    step = Step(label=key, key=key, device="h100", num_devices=count)
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.MITHRIL_H100
+    k8s = k8s_plugin.get_k8s_plugin(step, "test")["kubernetes"]
+    assert "metadata" not in k8s
+    assert k8s["podSpec"]["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+    assert k8s["podSpec"]["containers"][0]["resources"] == {
+        "limits": {"nvidia.com/gpu": count}
+    }
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"num_devices": 0},
+        {"no_plugin": True},
+        {"num_devices": 1, "num_nodes": 2},
+        {"label": ":docker: build"},
+    ],
+    ids=["zero-gpus", "no-plugin", "two-nodes", "docker-label"],
+)
+def test_listed_h100_step_without_a_shared_pod_stays_off_the_shared_queue(
+    fake_global_config, fields
+):
+    # These configurations get no k8s plugin, or no GPU, so they cannot carry
+    # the HAMi limit, selector and toleration the shared queue relies on.
+    key = "v1-attention-h100-mi300"
+    step = Step(**{"label": key, "key": key, "device": "h100", **fields})
+    assert k8s_plugin.h100_hami_quota_mib(step) is None
+    assert buildkite_step.get_agent_queue(step) != AgentQueue.H100_K8S_HAMI
+
+
+def test_h100_quota_does_not_follow_a_key_to_b200(fake_global_config):
+    step = Step(label="Other GPU", key="v1-attention-h100-mi300", device="b200-k8s")
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S
+    pod = k8s_plugin.get_k8s_plugin(step, "test")["kubernetes"]["podSpec"]
+    assert pod["containers"][0]["resources"] == {"limits": {"nvidia.com/gpu": 1}}

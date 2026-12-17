@@ -36,7 +36,7 @@ from utils_lib.docker_utils import (
     get_torch_nightly_image,
 )
 from global_config import get_global_config, _matches_run_all_patterns
-from plugin.k8s_plugin import get_k8s_plugin, uses_b200_hami
+from plugin.k8s_plugin import get_k8s_plugin, h100_hami_quota_mib, uses_b200_hami
 from plugin.docker_plugin import DOCKER_CHECKOUT_MOUNT_PATH, get_docker_plugin
 from constants import AgentQueue, DeviceType
 from recorder_switches import fnrec_enabled, kernrec_amd_enabled, kernrec_enabled
@@ -452,11 +452,9 @@ def get_agent_queue(step: Step):
     elif step.device == DeviceType.A100:
         return AgentQueue.A100
     elif step.device == DeviceType.H100:
-        # Route multi-GPU H100 tests to RedHat Frankfurt queue
-        if step.num_devices is not None and step.num_devices >= 4:
-            return AgentQueue.MITHRIL_H100
-        else:
-            return AgentQueue.MITHRIL_H100
+        if h100_hami_quota_mib(step) is not None:
+            return AgentQueue.H100_K8S_HAMI
+        return AgentQueue.MITHRIL_H100
     elif step.device == DeviceType.H200:
         return AgentQueue.H200
     elif step.device == DeviceType.H200_18GB:
