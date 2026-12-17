@@ -3,6 +3,8 @@ import os
 import pathlib
 
 
+PACKAGE = os.environ.get("FNREC_PACKAGE") or "vllm"
+
 # ci_setup.sh fetches these next to this script.
 HERE = pathlib.Path(__file__).parent
 FNREC_SOURCE = (HERE / "fnrec.py").read_text()
@@ -57,10 +59,10 @@ if PYTEST_SOURCE is not None:
     "    pass\n"
 )
 
-# Same as the container installer: print where vllm's code is.
-spec = importlib.util.find_spec("vllm")
+# Same as the container installer: print where the recorded package's code is.
+spec = importlib.util.find_spec(PACKAGE)
 print(
     pathlib.Path(spec.origin).parent
     if spec is not None and spec.origin
-    else target / "vllm"
+    else target / PACKAGE
 )

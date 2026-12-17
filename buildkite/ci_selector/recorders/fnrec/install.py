@@ -4,6 +4,8 @@ import pathlib
 import site
 
 
+PACKAGE = os.environ.get("FNREC_PACKAGE") or "vllm"
+
 # ci_setup.sh fetches these next to this script.
 HERE = pathlib.Path(__file__).parent
 FNREC_SOURCE = (HERE / "fnrec.py").read_text()
@@ -19,7 +21,7 @@ def site_dir():
     is never read, so only accept it if it is a site directory.
     """
     dirs = [p for p in site.getsitepackages() if os.path.isdir(p)]
-    spec = importlib.util.find_spec("vllm")
+    spec = importlib.util.find_spec(PACKAGE)
     if spec is not None and spec.origin:
         parent = str(pathlib.Path(spec.origin).parent.parent)
         if parent in dirs:
@@ -46,10 +48,10 @@ if PYTEST_SOURCE is not None:
 # Loads fnrec at every interpreter start, including subprocesses.
 (target / "fnrec.pth").write_text("import fnrec\n")
 
-# FNREC_ROOT is where vllm's code is, not where we installed to.
-spec = importlib.util.find_spec("vllm")
+# FNREC_ROOT is where the recorded package's code is, not where we installed to.
+spec = importlib.util.find_spec(PACKAGE)
 print(
     pathlib.Path(spec.origin).parent
     if spec is not None and spec.origin
-    else target / "vllm"
+    else target / PACKAGE
 )
