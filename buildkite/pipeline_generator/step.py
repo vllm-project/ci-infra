@@ -82,6 +82,7 @@ HAMI_MIRROR_QUEUES = {"b300": AgentQueue.B300_K8S_HAMI}
 class HamiMirror(BaseModel, extra="forbid"):
     label: str = Field(min_length=1)
     gpu_memory_mib: int = Field(strict=True, gt=0)
+    skip_timeout: bool = Field(default=False, strict=True)
 
 
 class HamiMirrorStep(Step):
@@ -112,10 +113,12 @@ def _hami_mirror(step: Step, target: str, config: dict) -> Optional[HamiMirrorSt
         or config.get("torch_nightly") == "1"
     ):
         return None
+    exclude = {"key", "label", "device", "mirror", "automatic_shard"}
+    if spec.skip_timeout:
+        # An unsharded mirror can run much longer than one source shard.
+        exclude.add("timeout_in_minutes")
     return HamiMirrorStep(
-        **step.model_dump(
-            exclude={"key", "label", "device", "mirror", "automatic_shard"}
-        ),
+        **step.model_dump(exclude=exclude),
         key=f"{target}-{step.key}",
         target=target,
         source_key=step.key,
