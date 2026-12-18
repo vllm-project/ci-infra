@@ -6,6 +6,7 @@ from typing import Optional
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
 from plugin.hf_token import get_hf_readonly_token_env
+from global_config import get_global_config
 from step import HamiMirrorStep, Step
 
 HF_HOME = "/root/.cache/huggingface"
@@ -452,6 +453,17 @@ def _head_includes_commit(commit: str) -> bool:
     return True
 
 
+def _torch_nightly_build() -> bool:
+    """Limits were measured on the release torch; nightly torch needs more memory."""
+    try:
+        config = get_global_config()
+    except ValueError:
+        # "Global config not initialized": only unit tests that build a plugin
+        # directly; every pipeline run initializes it before generating steps.
+        return False
+    return config.get("torch_nightly") == "1"
+
+
 def h100_hami_quota_mib(step: Step) -> Optional[int]:
     """Return the step's declared quota, else the listed H100 configuration's.
 
@@ -461,7 +473,7 @@ def h100_hami_quota_mib(step: Step) -> Optional[int]:
     Steps whose quota relies on a vLLM test fix keep whole cards on checkouts
     that do not include that commit.
     """
-    if step.device != DeviceType.H100:
+    if step.device != DeviceType.H100 or _torch_nightly_build():
         return None
     if step.no_plugin or (step.num_nodes and step.num_nodes >= 2):
         return None
@@ -512,7 +524,7 @@ def uses_b200_hami(step: Step) -> bool:
         does not set `whole_gpu`, is listed in `HAMI_GPUMEM_MIB` and requests
         the exact GPU count its quota was staged at.
     """
-    if step.device != DeviceType.B200_K8S or step.whole_gpu:
+    if step.device != DeviceType.B200_K8S or step.whole_gpu or _torch_nightly_build():
         return False
     if step.gpu_memory_gib is not None:
         return True

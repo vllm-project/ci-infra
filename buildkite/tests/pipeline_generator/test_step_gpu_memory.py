@@ -323,3 +323,21 @@ def test_b200_share_keeps_jit_caches_off_the_root_disk(fake_global_config, step)
 )
 def test_other_pods_keep_their_home(fake_global_config, step):
     assert "HOME" not in _env(step)
+
+
+@pytest.mark.parametrize(
+    ("step", "queue"),
+    [
+        (Step(label="Declared", key="not-in-any-table", device="b200-k8s", gpu_memory_gib=8), AgentQueue.B200_K8S),
+        (Step(label="Listed", key="v1-attention-b200", device="b200-k8s"), AgentQueue.B200_K8S),
+        (Step(label="Declared", key="not-in-any-table", device="h100", gpu_memory_gib=8), AgentQueue.MITHRIL_H100),
+        (Step(label="Listed", key="v1-attention-h100-mi300", device="h100"), AgentQueue.MITHRIL_H100),
+    ],
+    ids=["b200-declared", "b200-listed", "h100-declared", "h100-listed"],
+)
+def test_torch_nightly_builds_keep_whole_cards(fake_global_config, step, queue):
+    # Limits were measured on the release torch; nightly torch needs more memory.
+    fake_global_config["torch_nightly"] = "1"
+
+    assert buildkite_step.get_agent_queue(step) == queue
+    assert _limits(step) == {"nvidia.com/gpu": step.num_devices or 1}
