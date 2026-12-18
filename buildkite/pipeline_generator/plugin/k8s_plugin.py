@@ -454,7 +454,10 @@ def _head_includes_commit(commit: str) -> bool:
 
 
 def _torch_nightly_build() -> bool:
-    """Limits were measured on the release torch; nightly torch needs more memory."""
+    """Whether shared steps run as whole cards (on the sharing nodes) this build.
+
+    Limits were measured on the release torch; nightly torch needs more memory.
+    """
     try:
         config = get_global_config()
     except ValueError:
@@ -473,7 +476,7 @@ def h100_hami_quota_mib(step: Step) -> Optional[int]:
     Steps whose quota relies on a vLLM test fix keep whole cards on checkouts
     that do not include that commit.
     """
-    if step.device != DeviceType.H100 or _torch_nightly_build():
+    if step.device != DeviceType.H100:
         return None
     if step.no_plugin or (step.num_nodes and step.num_nodes >= 2):
         return None
@@ -524,7 +527,7 @@ def uses_b200_hami(step: Step) -> bool:
         does not set `whole_gpu`, is listed in `HAMI_GPUMEM_MIB` and requests
         the exact GPU count its quota was staged at.
     """
-    if step.device != DeviceType.B200_K8S or step.whole_gpu or _torch_nightly_build():
+    if step.device != DeviceType.B200_K8S or step.whole_gpu:
         return False
     if step.gpu_memory_gib is not None:
         return True
@@ -600,7 +603,7 @@ def get_k8s_plugin(step: Step, image: str):
         quota_mib = _b200_hami_quota_mib(step)
     else:
         quota_mib = h100_hami_quota_mib(step)
-        if quota_mib is not None:
+        if quota_mib is not None and not _torch_nightly_build():
             # Account for the in-memory model cache and /dev/shm on shared pods.
             num_gpus = step.num_devices or 1
             resources = plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]
@@ -626,14 +629,16 @@ def get_k8s_plugin(step: Step, image: str):
             }
         )
         container = pod_spec["containers"][0]
-        container["resources"]["limits"]["nvidia.com/gpumem"] = quota_mib
-        container.setdefault("env", []).append(
-            {"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota_mib)}
-        )
+        env = container.setdefault("env", [])
+        # Torch nightly: no gpumem, so HAMi assigns whole cards and loads no
+        # HAMi-core (DISABLE_HAMI_CORE_FOR_WHOLE_GPU on both clusters' plugin).
+        if isinstance(step, HamiMirrorStep) or not _torch_nightly_build():
+            container["resources"]["limits"]["nvidia.com/gpumem"] = quota_mib
+            env.append({"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota_mib)})
         if step.device == DeviceType.B200_K8S:
             # JIT caches (DeepJIT ~/.dj, ~/.cache/vllm) on the root disk time out
             # while a busy sharing node unpacks images; keep them in memory.
-            container["env"].append({"name": "HOME", "value": "/dev/shm"})
+            env.append({"name": "HOME", "value": "/dev/shm"})
 
     if step.device == DeviceType.L4:
         num_gpus = step.num_devices or 1

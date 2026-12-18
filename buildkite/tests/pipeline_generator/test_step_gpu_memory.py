@@ -328,16 +328,38 @@ def test_other_pods_keep_their_home(fake_global_config, step):
 @pytest.mark.parametrize(
     ("step", "queue"),
     [
-        (Step(label="Declared", key="not-in-any-table", device="b200-k8s", gpu_memory_gib=8), AgentQueue.B200_K8S),
-        (Step(label="Listed", key="v1-attention-b200", device="b200-k8s"), AgentQueue.B200_K8S),
-        (Step(label="Declared", key="not-in-any-table", device="h100", gpu_memory_gib=8), AgentQueue.MITHRIL_H100),
-        (Step(label="Listed", key="v1-attention-h100-mi300", device="h100"), AgentQueue.MITHRIL_H100),
+        (Step(label="Declared", key="not-in-any-table", device="b200-k8s", gpu_memory_gib=8), AgentQueue.B200_K8S_HAMI),
+        (Step(label="Listed", key="v1-attention-b200", device="b200-k8s"), AgentQueue.B200_K8S_HAMI),
+        (Step(label="Declared", key="not-in-any-table", device="h100", gpu_memory_gib=8, num_devices=2), AgentQueue.H100_K8S_HAMI),
+        (Step(label="Listed", key="v1-attention-h100-mi300", device="h100"), AgentQueue.H100_K8S_HAMI),
     ],
     ids=["b200-declared", "b200-listed", "h100-declared", "h100-listed"],
 )
-def test_torch_nightly_builds_keep_whole_cards(fake_global_config, step, queue):
+def test_torch_nightly_runs_shared_steps_as_whole_cards_on_hami_nodes(
+    fake_global_config, step, queue
+):
     # Limits were measured on the release torch; nightly torch needs more memory.
+    # Without gpumem, HAMi gives the pod whole cards and loads no HAMi-core.
     fake_global_config["torch_nightly"] = "1"
 
+    with patch("plugin.k8s_plugin.subprocess.run"):
+        k8s = k8s_plugin.get_k8s_plugin(step, "example/image:latest")["kubernetes"]
+    container = k8s["podSpec"]["containers"][0]
+    env = {e["name"] for e in container.get("env", [])}
+
     assert buildkite_step.get_agent_queue(step) == queue
-    assert _limits(step) == {"nvidia.com/gpu": step.num_devices or 1}
+    assert k8s["metadata"]["labels"]["vllm.ci/gpu-sharing"] == "hami"
+    assert k8s["podSpec"]["nodeSelector"]["gpu"] == "on"
+    assert {"key": "nvidia.com/gpu", "operator": "Equal", "value": "hami", "effect": "NoSchedule"} in k8s["podSpec"]["tolerations"]
+    assert "nvidia.com/gpumem" not in container["resources"]["limits"]
+    assert "VLLM_CI_HAMI_GPUMEM_MIB" not in env
+    # Whole-card pods keep the template's CPU and RAM, not the shared 96 GiB pod cap.
+    assert container["resources"]["limits"].get("memory") != "96Gi"
+
+
+def test_torch_nightly_keeps_unlisted_steps_off_the_sharing_nodes(fake_global_config):
+    fake_global_config["torch_nightly"] = "1"
+    step = Step(label="Other", key="not-in-any-table", device="b200-k8s")
+
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S
+    assert _limits(step) == {"nvidia.com/gpu": 1}
