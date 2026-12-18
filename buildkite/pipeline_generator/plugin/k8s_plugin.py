@@ -618,6 +618,10 @@ def get_k8s_plugin(step: Step, image: str):
         container.setdefault("env", []).append(
             {"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota_mib)}
         )
+        if step.device == DeviceType.B200_K8S:
+            # JIT caches (DeepJIT ~/.dj, ~/.cache/vllm) on the root disk time out
+            # while a busy sharing node unpacks images; keep them in memory.
+            container["env"].append({"name": "HOME", "value": "/dev/shm"})
 
     if step.device == DeviceType.L4:
         num_gpus = step.num_devices or 1

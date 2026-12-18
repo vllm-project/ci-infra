@@ -292,3 +292,34 @@ def test_a_declared_h100_share_gets_the_shared_pod_cpu_and_ram(fake_global_confi
     assert resources["requests"] == {"cpu": "4", "memory": "32Gi"}
     assert resources["limits"]["cpu"] == "20"
     assert resources["limits"]["memory"] == "96Gi"
+
+
+def _env(step):
+    with patch("plugin.k8s_plugin.subprocess.run"):
+        plugin = k8s_plugin.get_k8s_plugin(step, "example/image:latest")
+    container = plugin["kubernetes"]["podSpec"]["containers"][0]
+    return {e["name"]: e.get("value") for e in container.get("env", [])}
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        Step(label="Declared", key="not-in-any-table", device="b200-k8s", gpu_memory_gib=8),
+        Step(label="Listed", key="v1-attention-b200", device="b200-k8s"),
+    ],
+    ids=["declared", "listed"],
+)
+def test_b200_share_keeps_jit_caches_off_the_root_disk(fake_global_config, step):
+    assert _env(step)["HOME"] == "/dev/shm"
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        Step(label="Whole", key="not-in-any-table", device="b200-k8s"),
+        Step(label="H100", key="not-in-any-table", device="h100", gpu_memory_gib=8),
+    ],
+    ids=["b200-whole-card", "h100-share"],
+)
+def test_other_pods_keep_their_home(fake_global_config, step):
+    assert "HOME" not in _env(step)
