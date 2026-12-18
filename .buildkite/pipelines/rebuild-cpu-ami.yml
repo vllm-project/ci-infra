@@ -49,7 +49,7 @@ steps:
         fi
 
         AMI_NAME_PREFIX="vllm-buildkite-stack-linux-cpu-build"
-        TARGET_STACKS="bk-cpu-queue-postmerge-us-east-1"
+        TARGET_STACKS=""
         if [[ -n "$${CANARY_STACK_VERSION:-}" && -n "$${AMI_LINE:-}" ]]; then
           echo "Error: set CANARY_STACK_VERSION or AMI_LINE, not both"
           exit 1
@@ -70,7 +70,10 @@ steps:
           SSM_PARAM_US_EAST_1="/buildkite/cpu-build-ami/v7/us-east-1"
           TARGET_STACKS="bk-cpu-queue-premerge-us-east-1"
         elif [[ -n "$${AMI_LINE:-}" ]]; then
-          echo "Error: AMI_LINE must be v7 or unset, got: '$$AMI_LINE'"
+          echo "Error: AMI_LINE must be v7, got: '$$AMI_LINE'"
+          exit 1
+        else
+          echo "Error: the v6 AMI line has no target stacks; use AMI_LINE=v7"
           exit 1
         fi
 
@@ -263,7 +266,10 @@ steps:
         echo "us-east-1 AMI: $$US_EAST_1_AMI"
         buildkite-agent meta-data set "ami-us-east-1" "$$US_EAST_1_AMI"
         buildkite-agent meta-data set "ssm-param" "$$SSM_PARAM_US_EAST_1"
-        buildkite-agent meta-data set "target-stacks" "$$TARGET_STACKS"
+        # Canary builds have no rollout targets; meta-data rejects empty values.
+        if [[ -n "$$TARGET_STACKS" ]]; then
+          buildkite-agent meta-data set "target-stacks" "$$TARGET_STACKS"
+        fi
         buildkite-agent meta-data set "ami-name-prefix" "$$AMI_NAME_PREFIX"
     agents:
       queue: packer_build_queue

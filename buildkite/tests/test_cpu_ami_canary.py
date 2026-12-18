@@ -33,7 +33,7 @@ CANARY_AMI_PREFIX = "vllm-buildkite-stack-canary-linux-cpu-build"
 V7_AMI_PREFIX = "vllm-buildkite-stack-v7-linux-cpu-build"
 V6_SSM_PARAM = "/buildkite/cpu-build-ami/us-east-1"
 V7_SSM_PARAM = "/buildkite/cpu-build-ami/v7/us-east-1"
-V6_TARGET_STACKS = "bk-cpu-queue-postmerge-us-east-1"
+V6_TARGET_STACKS = ""
 V7_TARGET_STACKS = "bk-cpu-queue-premerge-us-east-1"
 PINNED_AGENT_VERSION = "3.138.2"
 
@@ -84,19 +84,16 @@ def test_commands_have_no_bare_dollar():
     assert bare_dollar_lines == []
 
 
-V6_SELECTION = f"6.21.0|{V6_AMI_PREFIX}|{V6_SSM_PARAM}|{V6_TARGET_STACKS}"
-
-
-def test_canary_selection_defaults_match_daily_v6():
-    assert_selection({}, V6_SELECTION)
-
-
-def test_canary_selection_with_empty_canary_version():
-    assert_selection({"CANARY_STACK_VERSION": "", "AMI_LINE": ""}, V6_SELECTION)
+def test_retired_v6_line_fails_before_the_bake():
+    for env in ({}, {"CANARY_STACK_VERSION": "", "AMI_LINE": ""}):
+        result = run_canary_selection(env)
+        assert result.returncode != 0
+        assert "v6 AMI line has no target stacks" in result.stdout
+        assert "|" not in result.stdout
 
 
 def test_canary_selection_with_canary_version():
-    # A canary keeps the v6 publish values, but its publish steps never run.
+    # A canary has no rollout targets, and its publish steps never run.
     assert_selection(
         {"CANARY_STACK_VERSION": "7.2.0"},
         f"7.2.0|{CANARY_AMI_PREFIX}|{V6_SSM_PARAM}|{V6_TARGET_STACKS}",
@@ -394,3 +391,31 @@ def test_exact_mode_keeps_same_base_agent(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert not install_reached
+
+
+def test_canary_records_no_empty_target_metadata(tmp_path):
+    agent = tmp_path / "buildkite-agent"
+    agent.write_text(
+        '#!/bin/bash\n[[ "$1 $2" == "meta-data set" && -n "$4" ]] || exit 1\n'
+        'echo "$3=$4"\n'
+    )
+    agent.chmod(agent.stat().st_mode | stat.S_IXUSR)
+    fragment = BUILD_COMMAND[BUILD_COMMAND.index('echo "us-east-1 AMI:'):]
+    for stacks in ("", V7_TARGET_STACKS):
+        result = subprocess.run(
+            ["bash", "-euc", fragment.replace("$$", "$")],
+            env={
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "US_EAST_1_AMI": "ami-0123456789abcdef0",
+                "SSM_PARAM_US_EAST_1": V7_SSM_PARAM,
+                "AMI_NAME_PREFIX": V7_AMI_PREFIX,
+                "TARGET_STACKS": stacks,
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        if stacks:
+            assert f"target-stacks={stacks}" in result.stdout
+        else:
+            assert "target-stacks=" not in result.stdout

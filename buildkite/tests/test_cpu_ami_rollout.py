@@ -107,14 +107,13 @@ def run_cleanup(tmp_path, extra_env=None):
     return result, deregistered
 
 
-def test_launch_templates_update_only_the_v6_ci_build_stack():
-    """Premerge us-east-1 runs Elastic CI Stack v7 and the release stacks boot
-    a hand-promoted AMI, so neither may get the daily v6 AMI."""
+def test_v6_line_has_no_launch_template_targets():
+    """Both image-build queues use v7; release AMIs are promoted by hand."""
     loops = re.findall(r"for STACK_NAME in ([^;]+);", command_of("update-launch-templates"))
     assert loops == ["$TARGET_STACKS"]
     # The first assignment in build-ami is the default (v6) line's target list.
     v6_targets = re.search(r'TARGET_STACKS="([^"]*)"', command_of("build-ami")).group(1)
-    assert v6_targets.split() == ["bk-cpu-queue-postmerge-us-east-1"]
+    assert v6_targets.split() == []
 
 
 def test_cleanup_keeps_the_release_ami(tmp_path):
