@@ -95,7 +95,7 @@ Queues on Elastic CI Stack v7 need AMIs built from the v7 base. The daily schedu
 |---|---|---|
 | AMI name | No bake | `vllm-buildkite-stack-v7-linux-cpu-build-*` |
 | SSM parameter | Existing `/buildkite/cpu-build-ami/us-east-1` retained | `/buildkite/cpu-build-ami/v7/us-east-1` |
-| Launch templates updated | None | `bk-cpu-queue-premerge-us-east-1` |
+| Launch templates updated | None | `bk-cpu-queue-premerge-us-east-1`, `bk-cpu-queue-postmerge-us-east-1` |
 
 A run without `AMI_LINE` fails in `build-ami` before Packer or metadata publication. The downstream SSM, launch-template and cleanup steps depend on that build, so they do not run. Disable the old v6 schedule and account for builds uploaded before this change: those builds retain their earlier commands. Keep the previous v6 AMI registered and its SSM parameter unchanged during the rollback window.
 
@@ -152,7 +152,7 @@ Add more images to the list in `scripts/pull-base-images.sh` as needed.
 
 The active daily AMI is stored at `/buildkite/cpu-build-ami/v7/us-east-1`. CloudFormation resolves `ImageIdParameter` during a stack update; the daily pipeline separately updates launch-template versions and ASG pointers. The retained `/buildkite/cpu-build-ami/us-east-1` value is a rollback candidate, and is no longer refreshed automatically.
 
-The daily v7 updater currently targets `bk-cpu-queue-premerge-us-east-1`. The release queues read `/buildkite/release-cpu-build-ami/us-east-1`, which `packer_build_queue` can read but not write. Existing v6 release stacks must retain their current approved AMI while the v6 line is retired. A daily v7 AMI is not a compatible promotion candidate for a v6 stack; moving release to v7 requires a separate reviewed stack/image migration.
+The daily v7 updater targets `bk-cpu-queue-premerge-us-east-1` and `bk-cpu-queue-postmerge-us-east-1`. Each daily AMI is shared by both queues: the updater processes premerge first and stops on an error before reaching later targets. Watch registration and jobs on both queues after every update. The release queues read `/buildkite/release-cpu-build-ami/us-east-1`, which `packer_build_queue` can read but not write. Existing v6 release stacks must retain their current approved AMI while the v6 line is retired. A daily v7 AMI is not a compatible promotion candidate for a v6 stack; moving release to v7 requires a separate reviewed stack/image migration.
 
 For a compatible image promotion, an authorized admin updates the release parameter and applies the matching release Terraform change. The stacks take the promoted value as `ImageId`. Cleanup protects the promoted AMI and any image an ASG can still launch. After the rollback retention window, remove old images only after checking stack, SSM, launch-template and recovery references. Canary image cleanup remains manual.
 
