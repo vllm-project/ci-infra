@@ -47,7 +47,7 @@ class Step(BaseModel):
     # HAMi GPU memory limit per GPU in binary GiB for a 1-2 GPU b200-k8s or h100
     # step: the step runs as a share of a card. Takes precedence over
     # ci-infra's HAMI_GPUMEM_MIB tables, which remain the fallback.
-    gpu_memory_gib: Optional[int] = Field(default=None, strict=True, gt=0)
+    gpu_memory_gib: Optional[int] = Field(default=None, strict=True)
     # Keep whole cards even if a ci-infra table lists the step.
     whole_gpu: Optional[bool] = None
     # Set by read_steps_from_job_dir: the step's yaml file, and whether the step
@@ -113,11 +113,12 @@ class Step(BaseModel):
                 f"{name}: gpu_memory_gib needs a single-node 1 or 2 GPU step "
                 "that runs in a Kubernetes pod; use whole_gpu: true otherwise."
             )
+        # The largest limit that still leaves room for a second job on the card.
         largest_gib = card_mib // (2 * 1024)
-        if self.gpu_memory_gib > largest_gib:
+        if not 1 <= self.gpu_memory_gib <= largest_gib:
             raise ValueError(
-                f"{name}: gpu_memory_gib {self.gpu_memory_gib} leaves no room for "
-                f"a second job on a {self.device} card; use at most "
+                f"{name}: gpu_memory_gib {self.gpu_memory_gib} is outside 1 to "
+                f"{largest_gib} for a {self.device} share; use at most "
                 f"{largest_gib} or whole_gpu: true."
             )
 

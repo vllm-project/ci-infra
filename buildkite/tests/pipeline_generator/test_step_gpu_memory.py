@@ -11,7 +11,7 @@ import pytest
 import yaml
 from constants import AgentQueue
 from plugin import k8s_plugin
-from step import HamiMirrorStep, Step, _hami_mirror
+from step import HamiMirrorStep, Step, _hami_mirror, read_steps_from_job_dir
 
 
 def _limits(step):
@@ -262,3 +262,33 @@ def test_b300_mirror_does_not_inherit_whole_gpu(fake_global_config):
     )
 
     assert _hami_mirror(step, "b300", fake_global_config).whole_gpu is None
+
+
+@pytest.mark.parametrize(("device", "largest_gib"), [("b200-k8s", 89), ("h100", 39)])
+@pytest.mark.parametrize("value", [0, -4])
+def test_a_non_positive_limit_states_the_allowed_range(device, largest_gib, value):
+    with pytest.raises(ValueError, match=f"outside 1 to {largest_gib} "):
+        Step(label="Bad", device=device, gpu_memory_gib=value)
+
+
+def test_an_unselected_bad_step_stops_reading_the_job_dir(fake_global_config, tmp_path):
+    (tmp_path / "area.yaml").write_text(
+        "group: G\nsteps:\n"
+        "- label: Good\n  key: good\n  device: h100\n  gpu_memory_gib: 12\n"
+        "- label: Bad\n  key: bad-step\n  device: h100\n  gpu_memory_gib: 40\n"
+    )
+
+    with pytest.raises(ValueError, match="bad-step"):
+        read_steps_from_job_dir(str(tmp_path))
+
+
+def test_a_declared_h100_share_gets_the_shared_pod_cpu_and_ram(fake_global_config):
+    step = Step(label="New", key="not-in-any-table", device="h100", gpu_memory_gib=12)
+
+    resources = k8s_plugin.get_k8s_plugin(step, "example/image:latest")["kubernetes"][
+        "podSpec"
+    ]["containers"][0]["resources"]
+
+    assert resources["requests"] == {"cpu": "4", "memory": "32Gi"}
+    assert resources["limits"]["cpu"] == "20"
+    assert resources["limits"]["memory"] == "96Gi"
