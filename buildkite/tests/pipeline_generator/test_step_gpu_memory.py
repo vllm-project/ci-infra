@@ -357,9 +357,46 @@ def test_torch_nightly_runs_shared_steps_as_whole_cards_on_hami_nodes(
     assert container["resources"]["limits"].get("memory") != "96Gi"
 
 
-def test_torch_nightly_keeps_unlisted_steps_off_the_sharing_nodes(fake_global_config):
+@pytest.mark.parametrize(
+    ("step", "queue"),
+    [
+        (Step(label="Unlisted", key="not-in-any-table", device="b200-k8s"), AgentQueue.B200_K8S_HAMI),
+        (Step(label="Whole", key="not-in-any-table", device="b200-k8s", num_devices=2, whole_gpu=True), AgentQueue.B200_K8S_HAMI),
+        (Step(label="Whole", key="v1-attention-h100-mi300", device="h100", whole_gpu=True), AgentQueue.H100_K8S_HAMI),
+        (Step(label="Unlisted", key="not-in-any-table", device="h100", num_devices=2), AgentQueue.H100_K8S_HAMI),
+    ],
+    ids=["b200-unlisted", "b200-whole-gpu", "h100-whole-gpu-listed", "h100-unlisted"],
+)
+def test_torch_nightly_runs_every_small_step_on_the_sharing_nodes(fake_global_config, step, queue):
+    # Exclusive whole cards there leave the ordinary nodes for 4 and 8 GPU jobs.
     fake_global_config["torch_nightly"] = "1"
-    step = Step(label="Other", key="not-in-any-table", device="b200-k8s")
+
+    with patch("plugin.k8s_plugin.subprocess.run"):
+        k8s = k8s_plugin.get_k8s_plugin(step, "example/image:latest")["kubernetes"]
+
+    assert buildkite_step.get_agent_queue(step) == queue
+    assert k8s["metadata"]["labels"]["vllm.ci/gpu-sharing"] == "hami"
+    assert _limits(step) == {"nvidia.com/gpu": step.num_devices or 1}
+
+
+@pytest.mark.parametrize(
+    ("step", "queue"),
+    [
+        (Step(label="Big", key="not-in-any-table", device="b200-k8s", num_devices=4), AgentQueue.B200_K8S),
+        (Step(label="Big", key="not-in-any-table", device="h100", num_devices=8), AgentQueue.MITHRIL_H100),
+        (Step(label="Multi-node", key="not-in-any-table", device="h100", num_devices=2, num_nodes=2), AgentQueue.MITHRIL_H100),
+        (Step(label="No plugin", key="not-in-any-table", device="b200-k8s", no_plugin=True), AgentQueue.B200_K8S),
+        (Step(label="No GPU", key="not-in-any-table", device="b200-k8s", no_gpu=True), AgentQueue.B200_K8S),
+    ],
+    ids=["b200-4gpu", "h100-8gpu", "multi-node", "no-plugin", "no-gpu"],
+)
+def test_torch_nightly_keeps_large_and_podless_steps_on_ordinary_nodes(fake_global_config, step, queue):
+    fake_global_config["torch_nightly"] = "1"
+
+    assert buildkite_step.get_agent_queue(step) == queue
+
+
+def test_regular_builds_keep_whole_gpu_steps_on_ordinary_nodes(fake_global_config):
+    step = Step(label="Whole", key="v1-attention-b200", device="b200-k8s", whole_gpu=True)
 
     assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S
-    assert _limits(step) == {"nvidia.com/gpu": 1}

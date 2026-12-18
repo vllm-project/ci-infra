@@ -537,6 +537,31 @@ def uses_b200_hami(step: Step) -> bool:
     )
 
 
+def _small_k8s_gpu_step(step: Step) -> bool:
+    """A 1 or 2 GPU b200-k8s/h100 step that runs in a single-node k8s pod."""
+    return (
+        step.device in (DeviceType.B200_K8S, DeviceType.H100)
+        and step.num_devices in (None, 1, 2)
+        and step.num_nodes in (None, 1)
+        and not step.no_plugin
+        and not step.no_gpu
+        and not step.label.startswith(":docker:")
+        # get_agent_queue sends this label to a CPU queue.
+        and step.label != "Documentation Build"
+    )
+
+
+def runs_on_hami(step: Step) -> bool:
+    """Whether `step` runs on its device's HAMi sharing nodes this build.
+
+    Steps with a share always do. On torch-nightly builds every small step does,
+    as exclusive whole cards, which leaves the ordinary nodes to 4 and 8 GPU jobs.
+    """
+    if uses_b200_hami(step) or h100_hami_quota_mib(step) is not None:
+        return True
+    return _torch_nightly_build() and _small_k8s_gpu_step(step)
+
+
 def get_k8s_plugin(step: Step, image: str):
     if step.device == DeviceType.INTEL_GPU_K8S:
         num_gpus = step.num_devices or 1
@@ -613,7 +638,7 @@ def get_k8s_plugin(step: Step, image: str):
             }
             resources["limits"].update(cpu=str(20 * num_gpus), memory="96Gi")
 
-    if quota_mib is not None:
+    if isinstance(step, HamiMirrorStep) or runs_on_hami(step):
         # HAMi's webhook only handles Pods carrying this label.
         metadata = plugin["kubernetes"].setdefault("metadata", {})
         metadata.setdefault("labels", {})["vllm.ci/gpu-sharing"] = "hami"
@@ -632,7 +657,9 @@ def get_k8s_plugin(step: Step, image: str):
         env = container.setdefault("env", [])
         # Torch nightly: no gpumem, so HAMi assigns whole cards and loads no
         # HAMi-core (DISABLE_HAMI_CORE_FOR_WHOLE_GPU on both clusters' plugin).
-        if isinstance(step, HamiMirrorStep) or not _torch_nightly_build():
+        if quota_mib is not None and (
+            isinstance(step, HamiMirrorStep) or not _torch_nightly_build()
+        ):
             container["resources"]["limits"]["nvidia.com/gpumem"] = quota_mib
             env.append({"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota_mib)})
         if step.device == DeviceType.B200_K8S:
