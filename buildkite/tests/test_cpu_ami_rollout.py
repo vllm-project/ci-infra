@@ -111,7 +111,7 @@ def test_v6_line_has_no_launch_template_targets():
     """Both image-build queues use v7; release AMIs are promoted by hand."""
     loops = re.findall(r"for STACK_NAME in ([^;]+);", command_of("update-launch-templates"))
     assert loops == ["$TARGET_STACKS"]
-    # The first assignment in build-ami is the default (v6) line's target list.
+    # Canary builds start with no targets; the retired v6 path fails before baking.
     v6_targets = re.search(r'TARGET_STACKS="([^"]*)"', command_of("build-ami")).group(1)
     assert v6_targets.split() == []
 
