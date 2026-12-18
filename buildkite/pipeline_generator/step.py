@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from typing import Optional, List, Dict, Any
 from pydantic import model_validator
 from typing_extensions import Self
@@ -79,6 +79,13 @@ class Step(BaseModel):
             )
         if self.concurrency_group is not None and not self.concurrency_group.strip():
             raise ValueError("'concurrency_group' must be a nonempty string.")
+        for field in ("gpu_memory_gib", "whole_gpu"):
+            # An empty YAML value is a mistake, not a request for the default.
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(
+                    f"{self.key or self.label}: {field} is empty; set a value "
+                    "or remove the line."
+                )
         if self.gpu_memory_gib is not None:
             self._validate_gpu_memory_gib()
         return self
@@ -99,6 +106,8 @@ class Step(BaseModel):
             or self.no_plugin
             or self.no_gpu
             or self.label.startswith(":docker:")
+            # get_agent_queue sends this label to a CPU queue.
+            or self.label == "Documentation Build"
         ):
             raise ValueError(
                 f"{name}: gpu_memory_gib needs a single-node 1 or 2 GPU step "
@@ -114,7 +123,12 @@ class Step(BaseModel):
 
     @classmethod
     def from_yaml(cls, yaml_data: dict):
-        return cls(**yaml_data)
+        try:
+            return cls(**yaml_data)
+        except ValidationError as e:
+            # Name the step: a field error alone does not say which one.
+            name = yaml_data.get("key") or yaml_data.get("label")
+            raise ValueError(f"{name}: {e}") from e
 
 
 # YAML can opt in to a supported target, never supply a queue or pod spec.

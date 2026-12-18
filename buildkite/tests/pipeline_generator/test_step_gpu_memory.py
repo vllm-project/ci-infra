@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import buildkite_step
 import pytest
+import yaml
 from constants import AgentQueue
 from plugin import k8s_plugin
 from step import HamiMirrorStep, Step, _hami_mirror
@@ -211,3 +212,53 @@ def test_b300_mirror_does_not_inherit_the_source_limit(fake_global_config):
     assert isinstance(mirror, HamiMirrorStep)
     assert mirror.gpu_memory_gib is None
     assert mirror.gpu_memory_mib == 4096
+
+
+def test_documentation_build_label_cannot_declare_a_limit():
+    # That label is routed to a CPU queue before the device is looked at.
+    with pytest.raises(ValueError, match="Documentation Build"):
+        Step(label="Documentation Build", device="h100", gpu_memory_gib=12)
+
+
+@pytest.mark.parametrize("field", ["gpu_memory_gib", "whole_gpu"])
+def test_an_empty_yaml_value_is_rejected_not_ignored(field):
+    data = yaml.safe_load(f"label: L\nkey: k\ndevice: h100\n{field}:\n")
+
+    with pytest.raises(ValueError, match=f"k: .*{field}"):
+        Step.from_yaml(data)
+
+
+def test_an_omitted_field_stays_valid():
+    step = Step.from_yaml(yaml.safe_load("label: L\nkey: k\ndevice: h100\n"))
+
+    assert step.gpu_memory_gib is None and step.whole_gpu is None
+
+
+@pytest.mark.parametrize("value", ["0", "-4", "'12'", "12.5", "true"])
+def test_a_bad_yaml_value_names_the_step(value):
+    data = yaml.safe_load(f"label: L\nkey: my-step-key\ndevice: h100\ngpu_memory_gib: {value}\n")
+
+    with pytest.raises(ValueError, match="^my-step-key: "):
+        Step.from_yaml(data)
+
+
+def test_declared_b200_limit_skips_the_kernel_fix_fallback(fake_global_config):
+    step = Step(label="Kernels", key="kernels-b200", device="b200-k8s", gpu_memory_gib=40)
+
+    with patch.object(k8s_plugin, "_head_includes_commit", return_value=False):
+        assert _limits(step)["nvidia.com/gpumem"] == 40 * 1024
+
+
+def test_b300_mirror_does_not_inherit_whole_gpu(fake_global_config):
+    fake_global_config.update(
+        github_repo_name="vllm-project/vllm", branch="main", pull_request="false"
+    )
+    step = Step(
+        label="Kernels",
+        key="kernels",
+        device="b200-k8s",
+        whole_gpu=True,
+        mirror={"b300": {"label": "(B300) Kernels", "gpu_memory_mib": 4096}},
+    )
+
+    assert _hami_mirror(step, "b300", fake_global_config).whole_gpu is None
