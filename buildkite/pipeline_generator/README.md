@@ -82,6 +82,26 @@ repositories:
   premerge: "vllm-ci-test-repo"     # Used for PR/pre-merge builds
 ```
 
+## Shared-GPU memory limits
+
+A `b200-k8s` or `h100` step with 1 or 2 GPUs can run as a HAMi share of a
+card. Set its GPU memory limit per GPU, in binary GiB:
+
+```yaml
+  gpu_memory_gib: 12
+```
+
+Inside the pod the GPU reports this limit as its total memory. Pick about
+2 GiB above the step's largest measured need, and prove the value with a
+scoped build on the shared queue first. The limit must leave room for a
+second job on the card: at most 89 on B200 and 39 on H100. To keep whole
+cards, set `whole_gpu: true` instead. An invalid value stops the pipeline
+upload and names the step.
+
+A step that declares neither falls back to `HAMI_GPUMEM_MIB` /
+`HAMI_GPUMEM_MIB_H100` in `plugin/k8s_plugin.py`. Steps in neither place
+keep whole cards.
+
 ## B300 HAMi mirrors
 
 Add a `b300` entry beside any existing mirrors on a keyed, single-GPU

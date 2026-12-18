@@ -139,8 +139,26 @@ def test_undeclared_unlisted_step_keeps_whole_cards(fake_global_config):
 def test_largest_limit_still_fits_two_jobs_per_card(device, largest_gib):
     Step(label="Fits", device=device, gpu_memory_gib=largest_gib)
 
-    with pytest.raises(ValueError, match=f"at most {largest_gib}"):
+    with pytest.raises(ValueError, match=f"at most {largest_gib} or whole_gpu"):
         Step(label="Too big", device=device, gpu_memory_gib=largest_gib + 1)
+
+
+def test_smallest_limit_is_one_gib():
+    assert Step(label="Tiny", device="h100", gpu_memory_gib=1).gpu_memory_gib == 1
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"device": "h100", "gpu_memory_gib": 12, "whole_gpu": True},
+        {"device": "l4", "gpu_memory_gib": 12},
+        {"device": "h100", "gpu_memory_gib": 12, "num_devices": 4},
+        {"device": "h100", "gpu_memory_gib": 40},
+    ],
+)
+def test_error_names_the_step_key(fields):
+    with pytest.raises(ValueError, match="Value error, my-step-key: "):
+        Step(label="Label", key="my-step-key", **fields)
 
 
 @pytest.mark.parametrize(
