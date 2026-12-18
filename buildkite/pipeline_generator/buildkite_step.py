@@ -1094,6 +1094,39 @@ def _kernrec_finish_command() -> str:
     )
 
 
+# Each model info cache miss costs a subprocess that imports vLLM, so fill the
+# cache in the background while the first tests start, as AMD jobs do.
+MODEL_INFO_FILL_COMMAND = (
+    'python3 -P -c "from vllm.model_executor.models.registry import ModelRegistry; '
+    'ModelRegistry.fill_model_info_cache()" >/dev/null 2>&1 &'
+)
+
+
+NVIDIA_GPU_DEVICES = (
+    None,
+    DeviceType.H100,
+    DeviceType.H200,
+    DeviceType.H200_18GB,
+    DeviceType.H200_35GB,
+    DeviceType.B200,
+    DeviceType.B200_K8S,
+    DeviceType.B300,
+    DeviceType.A100,
+    DeviceType.L4,
+    DeviceType.GH200,
+    DeviceType.DGX_SPARK,
+)
+
+
+def _fills_model_info_cache(step: Step) -> bool:
+    # python_only_compile.sh reinstalls vLLM under the fill.
+    return (
+        step.device in NVIDIA_GPU_DEVICES
+        and not step.no_gpu
+        and not any("python_only_compile.sh" in c for c in step.commands or [])
+    )
+
+
 def _get_setup_commands(step: Step, setup_profile: SetupProfile) -> List[str]:
     if step.label.startswith(":docker:") or step.no_plugin or setup_profile == "none":
         return []
@@ -1116,6 +1149,8 @@ def _get_setup_commands(step: Step, setup_profile: SetupProfile) -> List[str]:
             "echo '--- :gear: CUDA Coredump Setup'",
             "export CUDA_ENABLE_COREDUMP_ON_EXCEPTION=1 && export CUDA_COREDUMP_SHOW_PROGRESS=1 && export CUDA_COREDUMP_GENERATION_FLAGS='skip_nonrelocated_elf_images,skip_global_memory,skip_shared_memory,skip_local_memory,skip_constbank_memory'",
         ]
+        if _fills_model_info_cache(step):
+            commands.append(MODEL_INFO_FILL_COMMAND)
         if _kernrec_applies(step):
             commands.append(_kernrec_setup_command())
         return commands

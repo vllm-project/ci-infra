@@ -1484,3 +1484,31 @@ def test_a_step_that_retries_a_hook_code_keeps_its_own_rule_for_it():
             {"exit_status": [2, 203], "limit": 2},
         ],
     }
+
+
+@pytest.mark.parametrize(
+    ("device", "no_gpu", "command", "fills"),
+    [
+        (None, False, "pytest tests", True),
+        ("h200_35gb", False, "pytest tests", True),
+        ("h200_35gb", True, "pytest tests", False),
+        ("cpu", False, "pytest tests", False),
+        ("arm_cpu", False, "pytest tests", False),
+        ("l4", False, "bash python_only_compile.sh", False),
+    ],
+)
+def test_nvidia_gpu_jobs_fill_the_model_info_cache_in_the_background(
+    device, no_gpu, command, fills
+):
+    step = Step(label="Fill", device=device, no_gpu=no_gpu, commands=[command])
+
+    commands = buildkite_step._prepare_commands(
+        step, variables_to_inject={}, setup_profile="nvidia"
+    )
+
+    fill = [c for c in commands if "fill_model_info_cache" in c]
+    assert bool(fill) == fills
+    if fills:
+        assert fill[0].endswith("&")
+        assert commands.index(fill[0]) < commands.index(command)
+        subprocess.run(["sh", "-n", "-c", "\n".join(commands)], check=True)
