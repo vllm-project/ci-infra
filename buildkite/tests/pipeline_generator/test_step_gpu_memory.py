@@ -1,0 +1,195 @@
+"""A step's own `gpu_memory_gib` / `whole_gpu` decide its HAMi share.
+
+The vLLM step YAML is the source of truth; ci-infra's HAMI_GPUMEM_MIB tables
+are the fallback for steps that do not declare a limit.
+"""
+
+from unittest.mock import patch
+
+import buildkite_step
+import pytest
+from constants import AgentQueue
+from plugin import k8s_plugin
+from step import HamiMirrorStep, Step, _hami_mirror
+
+
+def _limits(step):
+    """The pod's GPU limits (H100 shares also get CPU and RAM limits)."""
+    with patch("plugin.k8s_plugin.subprocess.run"):
+        plugin = k8s_plugin.get_k8s_plugin(step, "example/image:latest")
+    limits = plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"]
+    return {name: value for name, value in limits.items() if name.startswith("nvidia")}
+
+
+@pytest.mark.parametrize(
+    ("device", "num_devices", "queue"),
+    [
+        ("b200-k8s", None, AgentQueue.B200_K8S_HAMI),
+        ("b200-k8s", 2, AgentQueue.B200_K8S_HAMI),
+        ("h100", 1, AgentQueue.H100_K8S_HAMI),
+        ("h100", 2, AgentQueue.H100_K8S_HAMI),
+    ],
+)
+def test_declared_limit_shares_an_unlisted_step(
+    fake_global_config, device, num_devices, queue
+):
+    step = Step(
+        label="New",
+        key="not-in-any-table",
+        device=device,
+        num_devices=num_devices,
+        gpu_memory_gib=12,
+    )
+
+    assert buildkite_step.get_agent_queue(step) == queue
+    assert _limits(step) == {
+        "nvidia.com/gpu": num_devices or 1,
+        "nvidia.com/gpumem": 12 * 1024,
+    }
+
+
+@pytest.mark.parametrize(
+    ("device", "key", "num_devices"),
+    [
+        ("b200-k8s", "v1-attention-b200", 1),
+        ("h100", "v1-attention-h100-mi300", 1),
+    ],
+)
+def test_declared_limit_overrides_the_table(fake_global_config, device, key, num_devices):
+    step = Step(
+        label=key, key=key, device=device, num_devices=num_devices, gpu_memory_gib=7
+    )
+
+    assert _limits(step)["nvidia.com/gpumem"] == 7 * 1024
+
+
+def test_declared_limit_skips_the_h100_vllm_fix_guard(fake_global_config):
+    # The guard protects old checkouts from the table's limit. A checkout that
+    # declares its own limit carries the matching tests.
+    step = Step(
+        label="ReplaySSM", key="replayssm-e2e", device="h100", gpu_memory_gib=26
+    )
+
+    with patch.object(k8s_plugin, "_head_includes_commit", return_value=False):
+        assert buildkite_step.get_agent_queue(step) == AgentQueue.H100_K8S_HAMI
+        assert _limits(step)["nvidia.com/gpumem"] == 26 * 1024
+
+
+def test_declared_limit_on_a_two_gpu_step_needs_no_table_gpu_count(
+    fake_global_config,
+):
+    # The tables only share a step at the GPU count it was staged at; a
+    # declared limit sits next to the step's own num_devices.
+    step = Step(
+        label="Kimi",
+        key="kimi-k3-unit-tests-b200",
+        device="b200-k8s",
+        num_devices=2,
+        gpu_memory_gib=6,
+    )
+
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S_HAMI
+    assert _limits(step) == {"nvidia.com/gpu": 2, "nvidia.com/gpumem": 6 * 1024}
+
+
+@pytest.mark.parametrize(
+    ("device", "key", "num_devices", "queue"),
+    [
+        ("b200-k8s", "v1-attention-b200", 1, AgentQueue.B200_K8S),
+        ("h100", "v1-attention-h100-mi300", 1, AgentQueue.MITHRIL_H100),
+    ],
+)
+def test_whole_gpu_keeps_a_listed_step_on_whole_cards(
+    fake_global_config, device, key, num_devices, queue
+):
+    step = Step(
+        label=key, key=key, device=device, num_devices=num_devices, whole_gpu=True
+    )
+
+    assert buildkite_step.get_agent_queue(step) == queue
+    assert _limits(step) == {"nvidia.com/gpu": num_devices}
+
+
+@pytest.mark.parametrize(
+    ("device", "key", "num_devices", "mib"),
+    [
+        ("b200-k8s", "v1-attention-b200", None, 24576),
+        ("h100", "v1-attention-h100-mi300", None, 10240),
+    ],
+)
+def test_undeclared_listed_step_falls_back_to_the_table(
+    fake_global_config, device, key, num_devices, mib
+):
+    step = Step(label=key, key=key, device=device, num_devices=num_devices)
+
+    assert _limits(step)["nvidia.com/gpumem"] == mib
+
+
+def test_undeclared_unlisted_step_keeps_whole_cards(fake_global_config):
+    step = Step(label="Other", key="not-in-any-table", device="b200-k8s")
+
+    assert buildkite_step.get_agent_queue(step) == AgentQueue.B200_K8S
+    assert _limits(step) == {"nvidia.com/gpu": 1}
+
+
+@pytest.mark.parametrize(
+    ("device", "largest_gib"),
+    [("b200-k8s", 89), ("h100", 39)],
+)
+def test_largest_limit_still_fits_two_jobs_per_card(device, largest_gib):
+    Step(label="Fits", device=device, gpu_memory_gib=largest_gib)
+
+    with pytest.raises(ValueError, match=f"at most {largest_gib}"):
+        Step(label="Too big", device=device, gpu_memory_gib=largest_gib + 1)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"device": "b200-k8s", "gpu_memory_gib": 0},
+        {"device": "b200-k8s", "gpu_memory_gib": -4},
+        {"device": "b200-k8s", "gpu_memory_gib": "12"},
+        {"device": "b200-k8s", "gpu_memory_gib": 12.5},
+        {"device": "b200-k8s", "gpu_memory_gib": 12, "whole_gpu": True},
+        {"device": "l4", "gpu_memory_gib": 12},
+        {"device": "h200_35gb", "gpu_memory_gib": 12},
+        {"device": None, "gpu_memory_gib": 12},
+        {"device": "h100", "gpu_memory_gib": 12, "num_devices": 4},
+        {"device": "h100", "gpu_memory_gib": 12, "num_devices": 0},
+        {"device": "h100", "gpu_memory_gib": 12, "num_devices": 2, "num_nodes": 2},
+        {"device": "h100", "gpu_memory_gib": 12, "no_plugin": True},
+        {"device": "h100", "gpu_memory_gib": 12, "no_gpu": True},
+    ],
+)
+def test_invalid_declarations_stop_the_pipeline(fields):
+    with pytest.raises(ValueError):
+        Step(label="Bad", **fields)
+
+
+def test_docker_label_cannot_declare_a_limit():
+    with pytest.raises(ValueError):
+        Step(label=":docker: build image", device="h100", gpu_memory_gib=12)
+
+
+def test_whole_gpu_alone_is_valid_on_any_step():
+    Step(label="Big", device="h100", num_devices=8, whole_gpu=True)
+    Step(label="Other GPU", device="l4", whole_gpu=True)
+
+
+def test_b300_mirror_does_not_inherit_the_source_limit(fake_global_config):
+    fake_global_config.update(
+        github_repo_name="vllm-project/vllm", branch="main", pull_request="false"
+    )
+    step = Step(
+        label="Kernels",
+        key="kernels",
+        device="b200-k8s",
+        gpu_memory_gib=8,
+        mirror={"b300": {"label": "(B300) Kernels", "gpu_memory_mib": 4096}},
+    )
+
+    mirror = _hami_mirror(step, "b300", fake_global_config)
+
+    assert isinstance(mirror, HamiMirrorStep)
+    assert mirror.gpu_memory_gib is None
+    assert mirror.gpu_memory_mib == 4096

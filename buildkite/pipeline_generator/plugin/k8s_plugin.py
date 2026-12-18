@@ -453,7 +453,7 @@ def _head_includes_commit(commit: str) -> bool:
 
 
 def h100_hami_quota_mib(step: Step) -> Optional[int]:
-    """Return the quota only for the listed H100 configuration.
+    """Return the step's declared quota, else the listed H100 configuration's.
 
     A step that gets no k8s plugin (``no_plugin``, multi-node or a ``:docker:``
     label; see ``buildkite_step``) cannot carry the HAMi pod fields, so it keeps
@@ -467,6 +467,10 @@ def h100_hami_quota_mib(step: Step) -> Optional[int]:
         return None
     if step.label.startswith(":docker:"):
         return None
+    if step.whole_gpu:
+        return None
+    if step.gpu_memory_gib is not None:
+        return step.gpu_memory_gib * 1024
     num_devices = 1 if step.num_devices is None else step.num_devices
     quota_mib = HAMI_GPUMEM_MIB_H100.get((step.key, num_devices))
     if quota_mib is None:
@@ -486,7 +490,10 @@ _PRE_FIX_KERNEL_QUOTAS_MIB = {
 }
 
 
-def _b200_hami_quota_mib(key: str) -> int:
+def _b200_hami_quota_mib(step: Step) -> int:
+    if step.gpu_memory_gib is not None:
+        return step.gpu_memory_gib * 1024
+    key = step.key
     if key in _PRE_FIX_KERNEL_QUOTAS_MIB and not _head_includes_commit(
         _KERNEL_TEST_MEMORY_FIX
     ):
@@ -501,12 +508,16 @@ def uses_b200_hami(step: Step) -> bool:
         step: Pipeline step definition.
 
     Returns:
-        True when `step` targets `b200-k8s`, is listed in `HAMI_GPUMEM_MIB`,
-        and requests the exact GPU count its quota was staged at.
+        True when `step` targets `b200-k8s` and declares `gpu_memory_gib`, or
+        does not set `whole_gpu`, is listed in `HAMI_GPUMEM_MIB` and requests
+        the exact GPU count its quota was staged at.
     """
+    if step.device != DeviceType.B200_K8S or step.whole_gpu:
+        return False
+    if step.gpu_memory_gib is not None:
+        return True
     return (
-        step.device == DeviceType.B200_K8S
-        and step.key in HAMI_GPUMEM_MIB
+        step.key in HAMI_GPUMEM_MIB
         and (step.num_devices or 1) == HAMI_GPUS.get(step.key, 1)
     )
 
@@ -574,7 +585,7 @@ def get_k8s_plugin(step: Step, image: str):
     if isinstance(step, HamiMirrorStep):
         quota_mib = step.gpu_memory_mib
     elif uses_b200_hami(step):
-        quota_mib = _b200_hami_quota_mib(step.key)
+        quota_mib = _b200_hami_quota_mib(step)
     else:
         quota_mib = h100_hami_quota_mib(step)
         if quota_mib is not None:

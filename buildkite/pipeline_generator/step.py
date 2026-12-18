@@ -9,6 +9,11 @@ import os
 import yaml
 
 
+# Card memory in MiB as the HAMi device plugin registers it (node annotation
+# hami.io/node-nvidia-register), for the devices whose steps can share a card.
+HAMI_CARD_MIB = {DeviceType.B200_K8S.value: 183359, DeviceType.H100.value: 81559}
+
+
 class Step(BaseModel):
     label: str
     group: str = ""
@@ -39,6 +44,12 @@ class Step(BaseModel):
     automatic_shard: Optional[bool] = None
     # Extra amd_run_all excludes for this step or its AMD mirror, e.g. "csrc/".
     amd_run_all_exclude_patterns: Optional[List[str]] = None
+    # HAMi GPU memory limit per GPU in binary GiB for a 1-2 GPU b200-k8s or h100
+    # step: the step runs as a share of a card. Takes precedence over
+    # ci-infra's HAMI_GPUMEM_MIB tables, which remain the fallback.
+    gpu_memory_gib: Optional[int] = Field(default=None, strict=True, gt=0)
+    # Keep whole cards even if a ci-infra table lists the step.
+    whole_gpu: Optional[bool] = None
     # Set by read_steps_from_job_dir: the step's yaml file, and whether the step
     # lists that file itself.
     source_file: Optional[str] = Field(default=None, exclude=True)
@@ -68,7 +79,38 @@ class Step(BaseModel):
             )
         if self.concurrency_group is not None and not self.concurrency_group.strip():
             raise ValueError("'concurrency_group' must be a nonempty string.")
+        if self.gpu_memory_gib is not None:
+            self._validate_gpu_memory_gib()
         return self
+
+    def _validate_gpu_memory_gib(self) -> None:
+        name = self.key or self.label
+        if self.whole_gpu:
+            raise ValueError(f"{name}: set gpu_memory_gib or whole_gpu, not both.")
+        card_mib = HAMI_CARD_MIB.get(self.device)
+        if card_mib is None:
+            raise ValueError(
+                f"{name}: gpu_memory_gib is supported only on devices "
+                f"{sorted(HAMI_CARD_MIB)}, not {self.device!r}."
+            )
+        if (
+            self.num_devices not in (None, 1, 2)
+            or self.num_nodes not in (None, 1)
+            or self.no_plugin
+            or self.no_gpu
+            or self.label.startswith(":docker:")
+        ):
+            raise ValueError(
+                f"{name}: gpu_memory_gib needs a single-node 1 or 2 GPU step "
+                "that runs in a Kubernetes pod; use whole_gpu: true otherwise."
+            )
+        largest_gib = card_mib // (2 * 1024)
+        if self.gpu_memory_gib > largest_gib:
+            raise ValueError(
+                f"{name}: gpu_memory_gib {self.gpu_memory_gib} leaves no room for "
+                f"a second job on a {self.device} card; use at most "
+                f"{largest_gib} or whole_gpu: true."
+            )
 
     @classmethod
     def from_yaml(cls, yaml_data: dict):
@@ -114,7 +156,15 @@ def _hami_mirror(step: Step, target: str, config: dict) -> Optional[HamiMirrorSt
         return None
     return HamiMirrorStep(
         **step.model_dump(
-            exclude={"key", "label", "device", "mirror", "automatic_shard"}
+            exclude={
+                "key",
+                "label",
+                "device",
+                "mirror",
+                "automatic_shard",
+                "gpu_memory_gib",
+                "whole_gpu",
+            }
         ),
         key=f"{target}-{step.key}",
         target=target,
