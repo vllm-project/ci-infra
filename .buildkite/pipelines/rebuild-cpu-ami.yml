@@ -1,7 +1,8 @@
 # Buildkite pipeline for rebuilding the CPU build AMI
 #
-# This pipeline is scheduled to run daily at 11 AM UTC (3 AM PST) to keep the
-# Docker layer cache fresh. The schedule is managed via Terraform.
+# The active daily schedule sets AMI_LINE=v7 to keep the Docker cache fresh.
+# Disable the retired v6 schedule; the default v6 path fails before baking.
+# Schedules are managed in the pipeline settings.
 #
 # The pipeline uses the dedicated packer_build_queue which has EC2 permissions
 # to create and manage AMIs and update SSM parameters.
@@ -19,11 +20,9 @@
 # The publish steps (update-ssm, update-launch-templates, cleanup-amis) are
 # skipped, so a canary build never rolls anything out.
 #
-# v7 line: AMI_LINE=v7 (set on its own daily schedule) builds from the
-# Elastic CI Stack v7.2.0 base and publishes to its own SSM parameter and
-# stack, so the v6 and v7 AMIs never reach each other's queues. build-ami
-# records the line's SSM parameter, target stacks and AMI name prefix as
-# meta-data; the publish steps read them from there.
+# AMI_LINE=v7 builds from the Elastic CI Stack v7.2.0 base and publishes to
+# the v7 SSM parameter and target list. build-ami records these values as
+# metadata for the publish steps. Canary builds have no rollout targets.
 
 env:
   SSM_PARAM_US_EAST_1: "/buildkite/cpu-build-ami/us-east-1"
