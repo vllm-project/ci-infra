@@ -172,6 +172,12 @@ elif [[ -n "${BUILDKITE_COMMIT:-}" ]]; then
   else
     IMAGE="<branch-image>"      # e.g. the premerge CI image
   fi
+  # A torch-nightly run tags every step's image <commit>-torch-nightly (the
+  # generator's get_image()). Pre-pull that one; the plain <commit> tag would let
+  # every agent pull the nightly image at once in the docker plugin.
+  if [[ "${TORCH_NIGHTLY:-}" == "1" ]]; then
+    IMAGE="${IMAGE}-torch-nightly"
+  fi
 else
   IMAGE=""
 fi
