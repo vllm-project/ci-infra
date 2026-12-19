@@ -30,23 +30,23 @@ This directory contains Packer configuration for building a custom AMI optimized
 
 ## Automation Flow
 
-The pipeline is fully automated - no manual steps required after initial setup:
+The active daily schedule sets `AMI_LINE=v7`. The former v6 schedule must be disabled; a default run without a line fails before baking. Existing image pins and release promotions require a maintainer to change them.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│  DAILY (3 AM PST / 11 AM UTC) - Buildkite Scheduled Pipeline                │
+│  DAILY v7 - Buildkite Scheduled Pipeline (AMI_LINE=v7)                │
 │  .buildkite/pipelines/rebuild-cpu-ami.yml                                   │
 │                                                                             │
 │  1. :packer: Build AMI                                                      │
 │     └── Packer builds in us-east-1                                          │
 │                                                                             │
 │  2. :aws: Update SSM Parameter                                              │
-│     └── /buildkite/cpu-build-ami/us-east-1 -> ami-xxx                       │
+│     └── /buildkite/cpu-build-ami/v7/us-east-1 -> ami-xxx                       │
 │                                                                             │
 │  3. :broom: Cleanup Old AMIs                                                │
 │     └── Keep 3 AMIs older than 3 days, delete the rest                      │
 │                                                                             │
-│  New instances automatically use the latest AMI via SSM dynamic reference.  │
+│  The pipeline updates the target launch templates and ASGs after SSM.  │
 │  (BuildkiteTerminateInstanceAfterJob=true ensures natural instance turnover)│
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -54,24 +54,7 @@ The pipeline is fully automated - no manual steps required after initial setup:
 
 ## Manual Build (for testing)
 
-```bash
-cd packer/cpu
-
-# Get source AMI from Buildkite stack (must match BUILDKITE_STACK_VERSION in pipeline)
-SOURCE_AMI=$(curl -s "https://s3.amazonaws.com/buildkite-aws-stack/v6.21.0/aws-stack.yml" | \
-  yq '.Mappings.AWSRegion2AMI.us-east-1.linuxamd64')
-
-# Get security group ID from SSM (created by Terraform)
-SECURITY_GROUP_ID=$(aws ssm get-parameter \
-  --name "/buildkite/packer/security-group-id" \
-  --query 'Parameter.Value' --output text --region us-east-1)
-
-packer init .
-packer build \
-  -var "source_ami=$SOURCE_AMI" \
-  -var "security_group_id=$SECURITY_GROUP_ID" \
-  buildkite-cpu-ami.pkr.hcl
-```
+Use the canary build below to bake an image without publishing it. To run the active daily path manually, use `AMI_LINE=v7` on a reviewed `main` commit. That path publishes the AMI and updates its target stacks, so it requires the same deployment checks as a scheduled run.
 
 ## Canary Build for a New Elastic CI Stack Version
 
@@ -83,7 +66,7 @@ variable `CANARY_STACK_VERSION=<new-stack-version>` (for example `7.2.0`). The
 build step then:
 
 - uses the `<new-stack-version>` base AMI,
-- keeps the base image's Buildkite agent automatically — `install-agent.sh`
+- keeps the base image's Buildkite agent automatically: `install-agent.sh`
   skips its install whenever the base image's stable agent is at least as new
   as its pin, so newer bases' watchdog never sees a downgrade,
 - names the AMI `vllm-buildkite-stack-canary-linux-cpu-build-*`, which the
@@ -100,21 +83,21 @@ for rollback.
 The publish steps (update SSM, update launch templates, cleanup) are skipped
 for any non-empty `CANARY_STACK_VERSION`, even on `main`, so a canary build
 never rolls anything out. `CANARY_STACK_VERSION` is never set in the
-pipeline's env, so scheduled daily v6 builds are unaffected. Don't combine it
+pipeline's env, so the daily v7 schedule does not select canary mode. Don't combine it
 with `AGENT_ONLY=1`: the agent-only bake runs first and ignores the canary
 version.
 
 ## Daily v7 AMI Line
 
-Queues on Elastic CI Stack v7 need AMIs built from the v7 base. A second daily
-schedule on the same pipeline, on `main` with `AMI_LINE=v7`, builds from the
-v7.2.0 base and publishes like the v6 build, but to its own targets:
+Queues on Elastic CI Stack v7 need AMIs built from the v7 base. The daily schedule on `main` must set `AMI_LINE=v7`; it builds from v7.2.0.
 
-| | v6 (default) | `AMI_LINE=v7` |
+| | Retired v6 default | `AMI_LINE=v7` |
 |---|---|---|
-| AMI name | `vllm-buildkite-stack-linux-cpu-build-*` | `vllm-buildkite-stack-v7-linux-cpu-build-*` |
-| SSM parameter | `/buildkite/cpu-build-ami/us-east-1` | `/buildkite/cpu-build-ami/v7/us-east-1` |
-| Launch templates updated | postmerge us-east-1 (release stacks are promoted by hand) | `bk-cpu-queue-premerge-us-east-1` |
+| AMI name | No bake | `vllm-buildkite-stack-v7-linux-cpu-build-*` |
+| SSM parameter | Existing `/buildkite/cpu-build-ami/us-east-1` retained | `/buildkite/cpu-build-ami/v7/us-east-1` |
+| Launch templates updated | None | `bk-cpu-queue-premerge-us-east-1` |
+
+A run without `AMI_LINE` fails in `build-ami` before Packer or metadata publication. The downstream SSM, launch-template and cleanup steps depend on that build, so they do not run. Disable the old v6 schedule and account for builds uploaded before this change: those builds retain their earlier commands. Keep the previous v6 AMI registered and its SSM parameter unchanged during the rollback window.
 
 The cleanup step filters on the line's own name prefix, so each line only
 deletes its own old AMIs, and neither matches canary AMIs. A v7 queue's stack
@@ -128,43 +111,12 @@ before switching the queue over in the same private-repo update.
 
 ## First-Time Setup
 
-1. **Deploy Terraform first** from the [private infrastructure repository](https://github.com/vllm-project/ci-infra-private) (maintainer access required). Review its deployment guidance and plan before applying:
-   ```bash
-   cd /path/to/ci-infra-private/terraform/aws
-   terraform apply
-   ```
+1. Have a maintainer provision the Packer network, IAM and SSM resources using the private infrastructure deployment guidance. Review the plan and use only its approved targets.
+2. Bake a canary matching the target stack version. Validate boot, agent registration, checkout and a real job before a queue migration. A v6-derived AMI cannot boot under the v7 template.
+3. Point the queue at its matching SSM image parameter in the same stack update as the version change. Drain replacement-capable updates and preserve the old AMI for rollback.
+4. Enable exactly one daily `main` schedule with `AMI_LINE=v7`. Verify its first publish and the AMI selected by each target ASG. Leave the retired v6 schedule disabled.
 
-2. **Trigger the pipeline** to build the first AMI:
-   - Go to Buildkite and trigger the "Rebuild CPU Build AMI" pipeline manually, OR
-   - Wait for the scheduled run at 3 AM PST (11 AM UTC)
-
-   Alternatively, build manually (requires Terraform to be deployed first for security group):
-   ```bash
-   cd packer/cpu
-
-   # Get source AMI from Buildkite stack
-   SOURCE_AMI=$(curl -s "https://s3.amazonaws.com/buildkite-aws-stack/v6.21.0/aws-stack.yml" | \
-     yq '.Mappings.AWSRegion2AMI.us-east-1.linuxamd64')
-
-   # Get security group ID from SSM
-   SECURITY_GROUP_ID=$(aws ssm get-parameter \
-     --name "/buildkite/packer/security-group-id" \
-     --query 'Parameter.Value' --output text --region us-east-1)
-
-   packer init .
-   packer build \
-     -var "source_ami=$SOURCE_AMI" \
-     -var "security_group_id=$SECURITY_GROUP_ID" \
-     buildkite-cpu-ami.pkr.hcl
-   ```
-
-3. **Update SSM parameter** with the AMI ID (if built manually):
-   ```bash
-   aws ssm put-parameter --name "/buildkite/cpu-build-ami/us-east-1" \
-       --value "ami-xxx" --type String --overwrite --region us-east-1
-   ```
-
-After this, the pipeline runs automatically at 3 AM PST (11 AM UTC) daily.
+Postmerge is removed from v6 updating before its private stack migration. Add it to the v7 updater only after that migration and real-job validation. Until then it keeps its current image. A rollback must remove it from v7 updating before downgrading the stack; re-enable v6 updating only through a separate reviewed change after the old stack/image pair is restored.
 
 ## Configuration Details
 
@@ -198,26 +150,11 @@ Add more images to the list in `scripts/pull-base-images.sh` as needed.
 
 ### SSM Parameter
 
-The latest AMI ID is stored in SSM Parameter Store:
-- `/buildkite/cpu-build-ami/us-east-1` - us-east-1 AMI ID
+The active daily AMI is stored at `/buildkite/cpu-build-ami/v7/us-east-1`. CloudFormation resolves `ImageIdParameter` during a stack update; the daily pipeline separately updates launch-template versions and ASG pointers. The retained `/buildkite/cpu-build-ami/us-east-1` value is a rollback candidate, and is no longer refreshed automatically.
 
-CloudFormation uses `{{resolve:ssm:...}}` to dynamically fetch the AMI ID.
+The daily v7 updater currently targets `bk-cpu-queue-premerge-us-east-1`. The release queues read `/buildkite/release-cpu-build-ami/us-east-1`, which `packer_build_queue` can read but not write. Existing v6 release stacks must retain their current approved AMI while the v6 line is retired. A daily v7 AMI is not a compatible promotion candidate for a v6 stack; moving release to v7 requires a separate reviewed stack/image migration.
 
-The pipeline rolls new AMIs out to `bk-cpu-queue-postmerge-us-east-1` only
-(`bk-cpu-queue-premerge-us-east-1` runs Elastic CI Stack v7 on its own AMI). The
-release queues read `/buildkite/release-cpu-build-ami/us-east-1`, which
-`packer_build_queue` can read but not write, so a release AMI is always a
-deliberate promotion. To promote an AMI to release, an admin runs:
-
-```bash
-aws ssm put-parameter --region us-east-1 --overwrite \
-  --name /buildkite/release-cpu-build-ami/us-east-1 --value ami-...
-```
-
-and then applies Terraform in ci-infra-private: the release stacks take that
-value as their `ImageId`, so the apply rolls it out. The cleanup step never
-deletes the AMI the parameter points to, or any AMI an Auto Scaling group can
-still launch (so the old release AMI survives until the apply).
+For a compatible image promotion, an authorized admin updates the release parameter and applies the matching release Terraform change. The stacks take the promoted value as `ImageId`. Cleanup protects the promoted AMI and any image an ASG can still launch. After the rollback retention window, remove old images only after checking stack, SSM, launch-template and recovery references. Canary image cleanup remains manual.
 
 ### AMI Lifecycle
 
