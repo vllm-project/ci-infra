@@ -62,12 +62,12 @@ steps:
           STACK_VERSION="$$CANARY_STACK_VERSION"
           AMI_NAME_PREFIX="vllm-buildkite-stack-canary-linux-cpu-build"
         elif [[ "$${AMI_LINE:-}" == "v7" ]]; then
-          # Only the image-build queue runs Elastic CI Stack v7 so far.
+          # Both image-build queues use the v7 AMI line.
           echo "--- :package: v7 AMI line (Elastic CI Stack v7.2.0)"
           STACK_VERSION="7.2.0"
           AMI_NAME_PREFIX="vllm-buildkite-stack-v7-linux-cpu-build"
           SSM_PARAM_US_EAST_1="/buildkite/cpu-build-ami/v7/us-east-1"
-          TARGET_STACKS="bk-cpu-queue-premerge-us-east-1"
+          TARGET_STACKS="bk-cpu-queue-premerge-us-east-1 bk-cpu-queue-postmerge-us-east-1"
         elif [[ -n "$${AMI_LINE:-}" ]]; then
           echo "Error: AMI_LINE must be v7, got: '$$AMI_LINE'"
           exit 1

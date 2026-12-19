@@ -34,7 +34,7 @@ V7_AMI_PREFIX = "vllm-buildkite-stack-v7-linux-cpu-build"
 V6_SSM_PARAM = "/buildkite/cpu-build-ami/us-east-1"
 V7_SSM_PARAM = "/buildkite/cpu-build-ami/v7/us-east-1"
 V6_TARGET_STACKS = ""
-V7_TARGET_STACKS = "bk-cpu-queue-premerge-us-east-1"
+V7_TARGET_STACKS = "bk-cpu-queue-premerge-us-east-1 bk-cpu-queue-postmerge-us-east-1"
 PINNED_AGENT_VERSION = "3.138.2"
 
 
