@@ -222,6 +222,26 @@ def test_image_definition_routes_to_that_image_only(state, vllm_repo):
     assert not sel.run_all, "an image definition must not fall through to run-all"
     rules = {r for rs in sel.selected_rules.values() for r in rs}
     assert "image-input" in rules
+    assert not (set(sel.selected) & cuda), (
+        "docker/Dockerfile.xpu leaked into CUDA image consumers"
+    )
+
+
+def test_dockerfile_rocm_does_not_leak_cuda_steps(state, vllm_repo):
+    """Regression (#1006): editing docker/Dockerfile.rocm must not drag in
+    CUDA image consumers via docker/Dockerfile.cpu + docker/Dockerfile.zen's
+    `ADD ./docker/ ./docker/`."""
+    graph = build_artifact_graph(vllm_repo, state.pipelines)
+    cuda = graph.steps_for("docker/Dockerfile")
+    rocm = graph.steps_for("docker/Dockerfile.rocm")
+    assert cuda and rocm
+    assert "docker/Dockerfile" not in state.artifacts.inputs_of.get("docker/", set())
+
+    sel = select(state, ["docker/Dockerfile.rocm"])
+    assert not sel.run_all
+    assert not (set(sel.selected) & cuda), (
+        "docker/Dockerfile.rocm leaked into CUDA image consumers"
+    )
 
 
 def test_image_input_steps_are_not_droppable(state, vllm_repo):
