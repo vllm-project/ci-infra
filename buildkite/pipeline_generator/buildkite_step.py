@@ -40,6 +40,7 @@ from plugin.k8s_plugin import get_k8s_plugin, h100_hami_quota_mib, uses_b200_ham
 from plugin.docker_plugin import DOCKER_CHECKOUT_MOUNT_PATH, get_docker_plugin
 from constants import AgentQueue, DeviceType
 from recorder_switches import fnrec_enabled, kernrec_amd_enabled, kernrec_enabled
+import jit_cache
 import runtime_shard
 from unblock_jobs import plain_label
 
@@ -415,8 +416,25 @@ def _get_step_plugin(step: Step):
         return get_k8s_plugin(step, get_image(use_cpu, xpu=use_xpu))
     elif step.device == DeviceType.ARM_CPU:
         return {"docker#v5.2.0": get_docker_plugin(step, get_image(True, True))}
-    else:
-        return {"docker#v5.2.0": get_docker_plugin(step, get_image(use_cpu, use_arm64))}
+    plugin = get_docker_plugin(step, get_image(use_cpu, use_arm64))
+    if _jit_cache_commands(step, "nvidia")[1]:
+        plugin["mount_buildkite_agent"] = True
+    return {"docker#v5.2.0": plugin}
+
+
+def _jit_cache_commands(
+    step: Step, setup_profile: SetupProfile
+) -> Tuple[List[str], List[str]]:
+    """What goes before and after the step's commands; both empty without a seed."""
+    if setup_profile == "amd" and not is_amd_gpu_device(step.device):
+        step = amd_mirror_step(step) or step
+    key = step.key or _generate_step_key(step.label)
+    name = jit_cache.seed_name(step, key, get_agent_queue(step), setup_profile)
+    if not name:
+        return [], []
+    # The upload step does not wait for a deferred step.
+    runs = _step_should_run(step, get_global_config()["list_file_diff"])
+    return jit_cache.setup_commands(name), jit_cache.pack_commands(name) if runs else []
 
 
 def get_agent_queue(step: Step):
@@ -656,6 +674,8 @@ RECORDING_MIN_EXTRA_MINUTES = 20
 def _recording_timeout(
     step: Step, minutes: int, setup_profile: SetupProfile = "nvidia"
 ) -> int:
+    if _jit_cache_commands(step, setup_profile)[0]:
+        minutes += jit_cache.EXTRA_MINUTES
     if _kernrec_applies(step, setup_profile) or _fnrec_applies(step, setup_profile):
         return max(
             math.ceil(minutes * RECORDING_TIMEOUT_FACTOR[setup_profile]),
@@ -1129,6 +1149,14 @@ def _get_setup_commands(step: Step, setup_profile: SetupProfile) -> List[str]:
     raise ValueError(f"Unsupported setup profile: {setup_profile}")
 
 
+def _amd_script(commands: List[str]) -> str:
+    """One && list, so a failed entry stops the rest. The cache's pack starts a
+    new line: bash ignores `set -e` inside an entry that && follows, and a
+    failure in the middle of the step's last command would pass."""
+    pack = jit_cache.PACK_PREFIX
+    return " && ".join(commands).replace(f" && {pack}", f"\n{pack}")
+
+
 def _prepare_commands(
     step: Step,
     variables_to_inject: Dict[str, str],
@@ -1143,6 +1171,8 @@ def _prepare_commands(
     commands = (
         _fnrec_setup_commands(step, setup_profile) if fnrec_armed else []
     ) + _get_setup_commands(step, setup_profile)
+    start_cache, pack_cache = _jit_cache_commands(step, setup_profile)
+    commands += start_cache
     # Legacy AMD dind forwards no BUILDKITE_* into its container, so it cannot
     # mint the short-lived upload credential. Native AMD pods keep the job's
     # environment, which is all ci_otel.py needs to request it over HTTPS.
@@ -1188,6 +1218,8 @@ def _prepare_commands(
                 commands.append(f"{{\n{prepared_command}\n}}")
             else:
                 commands.append(prepared_command)
+
+    commands += pack_cache
 
     if setup_profile != "none" and _kernrec_applies(step, setup_profile):
         # After the step's own commands and before the exit, so the sidecar
@@ -1538,7 +1570,7 @@ def convert_group_step_to_buildkite_step(
                     key=step_key,
                     device=step.device,
                     num_devices=step.num_devices,
-                    commands_str=" && ".join(amd_commands),
+                    commands_str=_amd_script(amd_commands),
                     depends_on=step.depends_on,
                     extra_env=amd_env,
                     dind=step.dind,
@@ -1776,7 +1808,7 @@ def convert_group_step_to_buildkite_step(
                     key=f"amd-{step_key}",
                     device=amd["device"],
                     num_devices=amd_num_devices,
-                    commands_str=" && ".join(amd_commands),
+                    commands_str=_amd_script(amd_commands),
                     depends_on=amd.get("depends_on"),
                     extra_env=extra_env,
                     dind=amd.get("dind", True),
