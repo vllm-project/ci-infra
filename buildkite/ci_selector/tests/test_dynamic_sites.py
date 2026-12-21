@@ -400,3 +400,58 @@ def test_for_loop_over_literal_module_names_resolves_targets(tmp_path):
     graph = _mini_dispatch_repo(tmp_path, source, modules=["vllm.models.amd.mtp"])
     assert graph.imports.get(TEST_FILE, set()) == {"vllm/models/amd/mtp.py"}
     assert graph.dynamic_sites == []
+
+
+def test_dict_comp_with_dunder_name_fstring_resolves_targets(tmp_path):
+    """`{n: import_module(f'{__name__}.kernels.{n}') for n in ('k3', 'k5')}`
+    (like muse_spark/amd/mono/__init__.py) binds `__name__` to the module name
+    and comprehension targets to their literal strings."""
+    from ci_selector.codemap.graph.imports import build_graph
+    from ci_selector.codemap.repo import build_module_index
+
+    pkg_init = "vllm/dispatch/__init__.py"
+    source = (
+        "import importlib\n\n"
+        "def _load():\n"
+        "    return {\n"
+        '        name: importlib.import_module(f"{__name__}.kernels.{name}")\n'
+        '        for name in ("k3", "k5")\n'
+        "    }\n"
+    )
+    for rel, text in (
+        ("vllm/__init__.py", ""),
+        (pkg_init, source),
+        ("vllm/dispatch/kernels/__init__.py", ""),
+        ("vllm/dispatch/kernels/k3.py", ""),
+        ("vllm/dispatch/kernels/k5.py", ""),
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    graph = build_graph(tmp_path, build_module_index(tmp_path))
+    assert graph.imports.get(pkg_init, set()) == {
+        "vllm/dispatch/kernels/k3.py",
+        "vllm/dispatch/kernels/k5.py",
+    }
+    assert graph.dynamic_sites == []
+
+
+def test_for_loop_unpacking_module_const_table_resolves_targets(tmp_path):
+    """`for mod, fn in _TABLE: import_module(mod)` (like nemotron_shortcut/gdp.py)
+    reads module-level constant tuple tables and stays silent on external mods."""
+    source = (
+        "import importlib\n"
+        "\n"
+        "_KERNELS = (\n"
+        '    ("vllm.models.amd.mtp", "fn_a"),\n'
+        '    ("flashinfer.gdp_prefill", "fn_b"),\n'
+        ")\n"
+        "\n"
+        "def _check():\n"
+        "    for module_name, name in _KERNELS:\n"
+        "        hasattr(importlib.import_module(module_name), name)\n"
+    )
+    graph = _mini_dispatch_repo(tmp_path, source, modules=["vllm.models.amd.mtp"])
+    assert graph.imports.get(TEST_FILE, set()) == {"vllm/models/amd/mtp.py"}
+    assert graph.dynamic_sites == []

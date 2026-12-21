@@ -13,6 +13,7 @@ from amd import (
     AMD_ROCM_BASE_REFRESH_STEP_KEY,
     AMD_ROCM_STACK_FILES,
     amd_dependencies,
+    amd_nightly,
     amd_step_redefined,
     build_amd_step_options,
     ensure_amd_stack_error_retry,
@@ -28,14 +29,14 @@ from amd import (
     rocm_ci_repo,
     runs_on,
 )
-from step import Step
+from step import HAMI_MIRROR_QUEUES, HamiMirrorStep, Step
 from utils_lib.docker_utils import (
     get_image,
     get_ecr_cache_registry,
     get_torch_nightly_image,
 )
-from global_config import get_global_config
-from plugin.k8s_plugin import get_k8s_plugin
+from global_config import get_global_config, _matches_run_all_patterns
+from plugin.k8s_plugin import get_k8s_plugin, h100_hami_quota_mib, uses_b200_hami
 from plugin.docker_plugin import DOCKER_CHECKOUT_MOUNT_PATH, get_docker_plugin
 from constants import AgentQueue, DeviceType
 from recorder_switches import fnrec_enabled, kernrec_amd_enabled, kernrec_enabled
@@ -166,7 +167,13 @@ while True:
             raise
         print("GitHub API request failed (" + type(error).__name__ + ": " + str(error) + "); polling again.")
         check_runs = None
-    precommit_run = next((run for run in check_runs or [] if run["name"] == "pre-commit"), None)
+    # "run / pre-commit" is the job that runs pre-commit; "pre-commit" only
+    # relays its result from a GitHub-hosted runner, which can wait long for
+    # a runner. Read the real job, or the relay where there is no real job.
+    for name in ("run / pre-commit", "pre-commit"):
+        precommit_run = next((run for run in check_runs or [] if run["name"] == name), None)
+        if precommit_run:
+            break
     if precommit_run and precommit_run["status"] == "completed":
         conclusion = precommit_run["conclusion"]
         if conclusion == "success":
@@ -274,10 +281,16 @@ def _get_timeout_in_minutes(
 
 
 # Each step gets its own GitHub commit status next to the build's. Buildkite
-# posts a step-level status per step, its parallel jobs folded, and the condition
-# keeps it to the final result (passed, failed, or errored as a timeout does): no
-# pending or running updates, so one request per step, and a retry that passes
-# turns a red status green. Soft fails post nothing.
+# posts a step-level status per step, its parallel jobs folded. On PR builds
+# the condition keeps pending when the step is uploaded (state
+# waiting_for_dependencies, even without depends_on), so queued steps show;
+# non-PR builds (main, nightly) skip pending to avoid large upload bursts.
+# Every build posts the result on finished, canceled, or errored (a soft fail
+# posts success "Soft failed"), so a step that runs, errors, or is canceled
+# doesn't stay pending. A step whose dependency failed gets no further write:
+# it stays pending on a PR until the dependency is retried and the step runs.
+# Dropping the "Started..." write on running keeps at most two requests per
+# step. A retry that passes turns a red status green.
 STEP_STATUS_PREFIX = "ci/step: "
 
 
@@ -305,14 +318,17 @@ class BuildkiteCommandStep(BaseModel):
 
     @computed_field
     def notify(self) -> List[Dict[str, Any]]:
-        """The step's result status, named by its label as written, so after
-        " Shard %N/%t" is added; GitHub doesn't render Buildkite's emoji."""
+        """The step's pending (PR builds) and result status, named by its label
+        as written, so after " Shard %N/%t" is added; GitHub doesn't render
+        Buildkite's emoji."""
         name = plain_label(self.label)
         return [
             {
                 "github_commit_status": {"context": STEP_STATUS_PREFIX + name},
                 "if": (
-                    'step.outcome == "passed" || step.outcome == "hard_failed"'
+                    '(step.state == "waiting_for_dependencies"'
+                    " && build.pull_request.id != null)"
+                    ' || step.state == "finished" || step.state == "canceled"'
                     ' || step.outcome == "errored"'
                 ),
             }
@@ -383,7 +399,7 @@ K8S_PLUGIN_DEVICES = (
 
 
 def _uses_k8s_plugin(step: Step) -> bool:
-    return step.device in K8S_PLUGIN_DEVICES
+    return isinstance(step, HamiMirrorStep) or step.device in K8S_PLUGIN_DEVICES
 
 
 def _get_step_plugin(step: Step):
@@ -404,6 +420,8 @@ def _get_step_plugin(step: Step):
 
 
 def get_agent_queue(step: Step):
+    if isinstance(step, HamiMirrorStep):
+        return HAMI_MIRROR_QUEUES[step.target]
     branch = get_global_config()["branch"]
     if step.device == DeviceType.AMD_CPU or step.device == DeviceType.AMD_CPU.value:
         return AgentQueue.AMD_CPU
@@ -434,11 +452,9 @@ def get_agent_queue(step: Step):
     elif step.device == DeviceType.A100:
         return AgentQueue.A100
     elif step.device == DeviceType.H100:
-        # Route multi-GPU H100 tests to RedHat Frankfurt queue
-        if step.num_devices is not None and step.num_devices >= 4:
-            return AgentQueue.MITHRIL_H100
-        else:
-            return AgentQueue.MITHRIL_H100
+        if h100_hami_quota_mib(step) is not None:
+            return AgentQueue.H100_K8S_HAMI
+        return AgentQueue.MITHRIL_H100
     elif step.device == DeviceType.H200:
         return AgentQueue.H200
     elif step.device == DeviceType.H200_18GB:
@@ -450,7 +466,11 @@ def get_agent_queue(step: Step):
     elif step.device == DeviceType.B200:
         return AgentQueue.B200
     elif step.device == DeviceType.B200_K8S:
+        if uses_b200_hami(step):
+            return AgentQueue.B200_K8S_HAMI
         return AgentQueue.B200_K8S
+    elif step.device == DeviceType.B300:
+        return AgentQueue.B300_8
     elif step.device == DeviceType.INTEL_CPU:
         return AgentQueue.INTEL_CPU
     elif step.device == DeviceType.INTEL_HPU:
@@ -580,15 +600,35 @@ KERNREC_AMD_SKIP_STEPS = {
     "engine-preprocess-error-handling": "forks after GPU use",
 }
 
+# AMD devices the ROCm recorder stays off, and why. A PR build never arms it,
+# so a new device's first job under rocprofiler-sdk dispatch tracing would be
+# in the nightly. Back on once a recorded run of the device's steps passes.
+KERNREC_AMD_SKIP_DEVICES = {
+    DeviceType.AMD_GFX1151.value: "not yet run under rocprofiler-sdk",
+    DeviceType.AMD_GFX1201.value: "not yet run under rocprofiler-sdk",
+}
+
+
+def _amd_device(step: Step) -> Optional[str]:
+    """The AMD device the step runs on: its own, or its AMD mirror's."""
+    if is_amd_gpu_device(step.device):
+        return step.device
+    return ((step.mirror or {}).get("amd") or {}).get("device")
+
 
 def _kernrec_applies(step: Step, setup_profile: SetupProfile = "nvidia") -> bool:
     """Whether the step can load a backend-specific kernel recorder."""
+    # The primary job owns selector recordings. Mirrors run the tests once
+    # without producing duplicate recorder artifacts.
+    if isinstance(step, HamiMirrorStep):
+        return False
     if setup_profile == "amd":
         enabled = (
             kernrec_amd_enabled()
             and not (step.num_nodes and step.num_nodes > 1)
             and not (step.key or "").startswith(tuple(KERNREC_AMD_SKIP_STEP_PREFIXES))
             and step.key not in KERNREC_AMD_SKIP_STEPS
+            and _amd_device(step) not in KERNREC_AMD_SKIP_DEVICES
         )
     elif setup_profile == "none":
         enabled = False
@@ -722,6 +762,7 @@ def _fnrec_applies(step: Step, setup_profile: SetupProfile) -> bool:
     """
     return (
         fnrec_enabled()
+        and not isinstance(step, HamiMirrorStep)
         and setup_profile != "none"
         and not step.label.startswith(":docker:")
         and not (step.num_nodes and step.num_nodes >= 2)
@@ -1784,7 +1825,7 @@ def convert_group_step_to_buildkite_step(
 
 def _step_should_run(step: Step, list_file_diff: List[str]) -> bool:
     global_config = get_global_config()
-    if global_config["aiter_nightly"] == "1":
+    if amd_nightly(global_config):
         # Scheduled: nobody would unblock its steps, so NOAUTO does not apply.
         return step.key in global_config["only_step_keys"]
     if os.getenv("NOAUTO") == "1":
@@ -1794,9 +1835,10 @@ def _step_should_run(step: Step, list_file_diff: List[str]) -> bool:
     # The test selector's choice (selector_gate.py), prerequisites included.
     # Unlike only_step_keys it removes nothing: the rest are deferred, so
     # "Run more jobs" still offers them.
-    # AMD steps, native or mirrored, stay on the rules below.
-    if global_config.get("selector_step_keys") is not None and not is_amd_device(
-        step.device
+    # AMD steps, native or mirrored, join when VLLM_CI_SELECTOR_AMD=on applies
+    # (`selector_amd_applied`); otherwise they stay on the rules below.
+    if global_config.get("selector_step_keys") is not None and (
+        global_config.get("selector_amd_applied") or not is_amd_device(step.device)
     ):
         return step.key in global_config["selector_step_keys"]
     if step.key and (
@@ -1829,7 +1871,14 @@ def _step_should_run(step: Step, list_file_diff: List[str]) -> bool:
     # AMD is not selected by ci-selector yet: a file that runs everything on
     # AMD may be narrowed on CUDA (csrc/, which ROCm compiles through HIPify).
     if global_config.get("amd_run_all") and is_amd_device(step.device):
-        return True
+        # A step's own excludes add to the pipeline's.
+        excludes = step.amd_run_all_exclude_patterns
+        if not excludes or _matches_run_all_patterns(
+            list_file_diff,
+            global_config.get("amd_run_all_patterns"),
+            (global_config.get("amd_run_all_exclude_patterns") or []) + excludes,
+        ):
+            return True
     if is_amd_device(step.device):
         return _source_file_dependencies_match(
             amd_dependencies(step, list_file_diff), list_file_diff
@@ -1847,13 +1896,23 @@ def _get_amd_mirror_effective_step(step: Step, amd: Dict[str, Any]) -> Step:
             source_file_dependencies.append(dependency)
     if not source_file_dependencies:
         source_file_dependencies = None
+    key = f"amd-{step.key or _generate_step_key(step.label)}"
+    excludes = amd.get(
+        "amd_run_all_exclude_patterns", step.amd_run_all_exclude_patterns
+    )
+    # mirror.amd is a plain dict, so not validated.
+    if excludes is not None and not isinstance(excludes, list):
+        raise ValueError(
+            f"{key}: amd_run_all_exclude_patterns must be a list, not {excludes!r}"
+        )
 
     return step.model_copy(
         update={
-            "key": f"amd-{step.key or _generate_step_key(step.label)}",
+            "key": key,
             "device": amd["device"],
             "dind": amd.get("dind", True),
             "optional": amd.get("optional", step.optional),
+            "amd_run_all_exclude_patterns": excludes,
             "source_file_dependencies": source_file_dependencies,
             "source_file_declared": step.source_file_declared
             or step.source_file in mirror_dependencies,

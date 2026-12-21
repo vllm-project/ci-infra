@@ -3,6 +3,7 @@ from typing import Optional, List, Dict, Any
 from pydantic import model_validator
 from typing_extensions import Self
 from collections import defaultdict
+from constants import AgentQueue, DeviceType
 from global_config import get_global_config
 import os
 import yaml
@@ -36,6 +37,8 @@ class Step(BaseModel):
     # Plan this step's tests into shards from main's timings (runtime_shard.py).
     # Unset follows the pipeline config's automatic_shard_default.
     automatic_shard: Optional[bool] = None
+    # Extra amd_run_all excludes for this step or its AMD mirror, e.g. "csrc/".
+    amd_run_all_exclude_patterns: Optional[List[str]] = None
     # Set by read_steps_from_job_dir: the step's yaml file, and whether the step
     # lists that file itself.
     source_file: Optional[str] = Field(default=None, exclude=True)
@@ -70,6 +73,59 @@ class Step(BaseModel):
     @classmethod
     def from_yaml(cls, yaml_data: dict):
         return cls(**yaml_data)
+
+
+# YAML can opt in to a supported target, never supply a queue or pod spec.
+HAMI_MIRROR_QUEUES = {"b300": AgentQueue.B300_K8S_HAMI}
+
+
+class HamiMirror(BaseModel, extra="forbid"):
+    label: str = Field(min_length=1)
+    gpu_memory_mib: int = Field(strict=True, gt=0)
+
+
+class HamiMirrorStep(Step):
+    source_key: str
+    target: str
+    gpu_memory_mib: int
+
+
+def _hami_mirror(step: Step, target: str, config: dict) -> Optional[HamiMirrorStep]:
+    spec = HamiMirror.model_validate(step.mirror[target])
+    if (
+        not step.key
+        or step.device not in (DeviceType.B200_K8S, DeviceType.H100)
+        or step.num_devices not in (None, 1)
+        or step.num_nodes not in (None, 1)
+        or step.no_plugin
+        or step.no_gpu
+    ):
+        raise ValueError(
+            f"{step.label}: mirror.{target} needs a keyed single-GPU CUDA K8s step"
+        )
+    # A PR can edit its own YAML. Never generate a job for the postmerge pool
+    # on that path, even as a deferred step.
+    if (
+        config.get("github_repo_name") != "vllm-project/vllm"
+        or config.get("branch") != "main"
+        or config.get("pull_request") != "false"
+        or config.get("torch_nightly") == "1"
+    ):
+        return None
+    return HamiMirrorStep(
+        **step.model_dump(
+            exclude={"key", "label", "device", "mirror", "automatic_shard"}
+        ),
+        key=f"{target}-{step.key}",
+        target=target,
+        source_key=step.key,
+        label=spec.label,
+        device=HAMI_MIRROR_QUEUES[target].value,
+        gpu_memory_mib=spec.gpu_memory_mib,
+        automatic_shard=False,
+        source_file=step.source_file,
+        source_file_declared=step.source_file_declared,
+    )
 
 
 def parse_steps_from_yaml(yaml_data: dict):
@@ -115,7 +171,14 @@ def read_steps_from_job_dir(job_dir: str):
                     if not step.source_file_dependencies:
                         step.source_file_dependencies = []
                     step.source_file_dependencies.append(source_file)
-            steps.extend(file_steps)
+            # Expand after inheriting group defaults, before selection and retries.
+            for step in file_steps:
+                steps.append(step)
+                for target in step.mirror or {}:
+                    if target in HAMI_MIRROR_QUEUES:
+                        mirror = _hami_mirror(step, target, global_config)
+                        if mirror:
+                            steps.append(mirror)
     return steps
 
 

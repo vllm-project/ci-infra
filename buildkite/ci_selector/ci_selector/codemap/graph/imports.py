@@ -190,8 +190,13 @@ def _parse_file(repo: Path, file: str, index: ModuleIndex, graph: ImportGraph) -
     nodes = list(ast.walk(tree))
     consts = _module_string_consts(nodes)
     consts |= _private_param_consts(consts, nodes)
+    if module and "__name__" not in consts:
+        consts["__name__"] = module
     options = _parametrize_options(nodes)
-    _FileVisitor(repo, file, module, index, graph, consts, options).visit(tree)
+    seq_consts = _module_seq_consts(nodes)
+    _FileVisitor(repo, file, module, index, graph, consts, options, seq_consts).visit(
+        tree
+    )
 
 
 def _module_string_consts(nodes: list[ast.AST]) -> dict[str, str]:
@@ -240,6 +245,84 @@ def _module_string_consts(nodes: list[ast.AST]) -> dict[str, str]:
         if len(set(values)) == 1:
             out[name] = values[0]
     return out
+
+
+def _module_seq_consts(nodes: list[ast.AST]) -> dict[str, list[ast.expr]]:
+    """Unambiguous `NAME = (..., ...)` literal sequence bindings in a file."""
+    seq_writes: dict[str, list[ast.expr]] = {}
+    write_count: dict[str, int] = {}
+    other_bindings: set[str] = set()
+
+    def note_seq(target: ast.expr, value: ast.expr) -> None:
+        if (
+            isinstance(target, ast.Name)
+            and isinstance(value, (ast.Tuple, ast.List, ast.Set))
+            and value.elts
+        ):
+            seq_writes[target.id] = list(value.elts)
+
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            write_count[node.id] = write_count.get(node.id, 0) + 1
+        elif isinstance(node, ast.arg):
+            other_bindings.add(node.arg)
+        elif isinstance(node, ast.alias):
+            other_bindings.add((node.asname or node.name).split(".", 1)[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            other_bindings.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            other_bindings.update(node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            other_bindings.add(node.name)
+
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                note_seq(target, node.value)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            note_seq(node.target, node.value)
+
+    return {
+        name: elts
+        for name, elts in seq_writes.items()
+        if name not in other_bindings and write_count.get(name, 0) == 1
+    }
+
+
+def _loop_bindings(
+    target: ast.expr,
+    iter_node: ast.expr,
+    seq_consts: dict[str, list[ast.expr]],
+) -> dict[str, set[str]]:
+    """Extract target -> literal string values for a `for` or comprehension."""
+    if isinstance(iter_node, (ast.Tuple, ast.List, ast.Set)):
+        elts: list[ast.expr] = list(iter_node.elts)
+    elif isinstance(iter_node, ast.Name) and iter_node.id in seq_consts:
+        elts = seq_consts[iter_node.id]
+    else:
+        return {}
+    if not elts:
+        return {}
+    if isinstance(target, ast.Name):
+        if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in elts):
+            return {target.id: {e.value for e in elts}}
+        return {}
+    if isinstance(target, (ast.Tuple, ast.List)) and all(
+        isinstance(t, ast.Name) for t in target.elts
+    ):
+        ncols = len(target.elts)
+        if not all(
+            isinstance(e, (ast.Tuple, ast.List)) and len(e.elts) == ncols for e in elts
+        ):
+            return {}
+        out: dict[str, set[str]] = {}
+        for i, t in enumerate(target.elts):
+            col = [e.elts[i] for e in elts]  # type: ignore[union-attr]
+            if all(
+                isinstance(c, ast.Constant) and isinstance(c.value, str) for c in col
+            ):
+                out[t.id] = {c.value for c in col}  # type: ignore[union-attr]
+        return out
+    return {}
 
 
 def _parametrize_options(nodes: list[ast.AST]) -> dict[str, set[str]]:
@@ -369,13 +452,24 @@ class _FileVisitor(ast.NodeVisitor):
     usually the real dispatch.
     """
 
-    def __init__(self, repo, file, module, index, graph, consts=None, options=None):
+    def __init__(
+        self,
+        repo,
+        file,
+        module,
+        index,
+        graph,
+        consts=None,
+        options=None,
+        seq_consts=None,
+    ):
         self.repo = repo
         self.file = file
         self.index = index
         self.graph = graph
         self.consts = consts or {}
         self.options = options or {}
+        self.seq_consts = seq_consts or {}
         self.package = _package_of(module, file)
         self.bare_dir = _bare_import_dir(repo, file)
         self.func_depth = 0
@@ -419,27 +513,41 @@ class _FileVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self.class_stack.pop()
 
-    def visit_For(self, node: ast.For) -> None:
-        if (
-            isinstance(node.target, ast.Name)
-            and isinstance(node.iter, (ast.Tuple, ast.List, ast.Set))
-            and node.iter.elts
-            and all(
-                isinstance(e, ast.Constant) and isinstance(e.value, str)
-                for e in node.iter.elts
-            )
-        ):
-            name = node.target.id
-            prev = self.options.get(name)
-            vals = {e.value for e in node.iter.elts}
-            old_options = self.options
-            self.options = {**old_options, name: (prev | vals) if prev else vals}
-            try:
-                self.generic_visit(node)
-            finally:
-                self.options = old_options
+    def _visit_with_bindings(
+        self, node: ast.AST, bindings: dict[str, set[str]]
+    ) -> None:
+        if not bindings:
+            self.generic_visit(node)
             return
-        self.generic_visit(node)
+        old_options = self.options
+        merged = dict(old_options)
+        for name, vals in bindings.items():
+            prev = merged.get(name)
+            merged[name] = (prev | vals) if prev else vals
+        self.options = merged
+        try:
+            self.generic_visit(node)
+        finally:
+            self.options = old_options
+
+    def visit_For(self, node: ast.For) -> None:
+        self._visit_with_bindings(
+            node, _loop_bindings(node.target, node.iter, self.seq_consts)
+        )
+
+    def _visit_comp(self, node: ast.AST) -> None:
+        bindings: dict[str, set[str]] = {}
+        for gen in node.generators:  # type: ignore[attr-defined]
+            for name, vals in _loop_bindings(
+                gen.target, gen.iter, self.seq_consts
+            ).items():
+                bindings.setdefault(name, set()).update(vals)
+        self._visit_with_bindings(node, bindings)
+
+    visit_DictComp = _visit_comp
+    visit_ListComp = _visit_comp
+    visit_SetComp = _visit_comp
+    visit_GeneratorExp = _visit_comp
 
     def visit_Import(self, node: ast.Import) -> None:
         sink = self._sink()

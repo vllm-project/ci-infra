@@ -2,8 +2,16 @@ import pytest
 
 import amd
 import buildkite_step
+from plugin import k8s_plugin
 import selector_gate
 import step as step_module
+
+
+@pytest.fixture(autouse=True)
+def _clear_git_ancestry_cache():
+    k8s_plugin._head_includes_commit.cache_clear()
+    yield
+    k8s_plugin._head_includes_commit.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +40,7 @@ def fake_global_config(monkeypatch):
         "nightly": "0",
         "torch_nightly": "0",
         "aiter_nightly": "0",
+        "rocm_tot": "0",
         "run_all": False,
         "list_file_diff": [],
         "fail_fast": False,
