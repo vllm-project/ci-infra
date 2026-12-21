@@ -33,21 +33,16 @@ WORK = f"{ROOT}/work"
 PACKED = f"{ROOT}/out"
 PACK_COMMAND = f"python3 {SCRIPT} pack "
 PACK_PREFIX = "{ _jit_rc=$$?; "
-PACK_SECONDS = 120  # each of pack and upload, after the tests
-# Added to the step's timeout, so cache work never times out a passing job.
-EXTRA_MINUTES = -(-(jit_cache_job.START_SECONDS + 2 * PACK_SECONDS) // 60)
+LIMIT = "timeout 60"  # on each of fetch, pack and upload, which take seconds
 BUCKET = "vllm-ci-selector"  # postmerge agents can write it
 PREFIX = "ci/jit-cache"  # beside ci/fnrec and ci/kernrec, which anyone can read
 SEED_URL = f"https://{BUCKET}.s3.us-west-2.amazonaws.com/{PREFIX}"
 ARTIFACTS = "jit-cache/*/*.tar.gz"  # under PACKED, and in the upload step
 
 
-def _queues() -> set:
-    queues = {q.strip() for q in os.getenv(QUEUES_ENV_VAR, "").split(",") if q.strip()}
-    unknown = queues - {q.value for q in AgentQueue}
-    if unknown:
-        raise ValueError(f"{QUEUES_ENV_VAR}: unknown queues {sorted(unknown)}")
-    return queues
+def _queues() -> List[AgentQueue]:
+    queues = os.getenv(QUEUES_ENV_VAR, "").split(",")
+    return [AgentQueue(q.strip()) for q in queues if q.strip()]
 
 
 def seed_name(step: Step, key: str, queue: str, setup_profile: str) -> Optional[str]:
@@ -58,7 +53,6 @@ def seed_name(step: Step, key: str, queue: str, setup_profile: str) -> Optional[
         queue not in _queues()
         or setup_profile == "none"
         or step.no_plugin
-        or step.label.startswith(":docker:")
         or (step.num_nodes and step.num_nodes >= 2)
         or (setup_profile == "amd" and step.dind and not rocm_build_layout())
         # A warm cache skips compiler code the recorder must see.
@@ -84,7 +78,8 @@ def setup_commands(name: str) -> List[str]:
     return [
         "echo '--- :floppy_disk: Compile cache'",
         f'{{ {{ mkdir -p {ROOT} && python3 -c "{unpack}" {_packed_script()} > {SCRIPT}'
-        f' && eval "$$(python3 {SCRIPT} start {SEED_URL} {name} {WORK})"; }}'
+        f' && _jit_env="$$({LIMIT} python3 {SCRIPT} start {SEED_URL} {name} {WORK})"'
+        ' && eval "$$_jit_env"; }'
         ' || echo "jit cache: setup skipped"; }',
     ]
 
@@ -96,13 +91,12 @@ def pack_commands(name: str) -> List[str]:
     there fails the job."""
     if not main_batch.trusted_main():
         return []
-    limit = f"timeout {PACK_SECONDS}"
     # $$? first: under `set +e` a failed command can still reach this line,
     # and its status must stay the step's.
     return [
         PACK_PREFIX + '{ [ "$$_jit_rc" = 0 ] && [ "$${CI_OVERALL_STATUS:-0}" = 0 ]'
-        f" && {limit} {PACK_COMMAND}{WORK} {PACKED}/jit-cache {name}"
-        f' && if [ -d {PACKED} ]; then (cd {PACKED} && {limit} buildkite-agent artifact upload "{ARTIFACTS}"); fi; }}'
+        f" && {LIMIT} {PACK_COMMAND}{WORK} {PACKED}/jit-cache {name}"
+        f' && if [ -d {PACKED} ]; then (cd {PACKED} && {LIMIT} buildkite-agent artifact upload "{ARTIFACTS}"); fi; }}'
         ' || echo "jit cache: upload skipped"; (exit $$_jit_rc); }'
     ]
 

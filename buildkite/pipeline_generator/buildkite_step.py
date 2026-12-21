@@ -416,10 +416,8 @@ def _get_step_plugin(step: Step):
         return get_k8s_plugin(step, get_image(use_cpu, xpu=use_xpu))
     elif step.device == DeviceType.ARM_CPU:
         return {"docker#v5.2.0": get_docker_plugin(step, get_image(True, True))}
-    plugin = get_docker_plugin(step, get_image(use_cpu, use_arm64))
-    if _jit_cache_commands(step, "nvidia")[1]:
-        plugin["mount_buildkite_agent"] = True
-    return {"docker#v5.2.0": plugin}
+    else:
+        return {"docker#v5.2.0": get_docker_plugin(step, get_image(use_cpu, use_arm64))}
 
 
 def _jit_cache_commands(
@@ -674,8 +672,6 @@ RECORDING_MIN_EXTRA_MINUTES = 20
 def _recording_timeout(
     step: Step, minutes: int, setup_profile: SetupProfile = "nvidia"
 ) -> int:
-    if _jit_cache_commands(step, setup_profile)[0]:
-        minutes += jit_cache.EXTRA_MINUTES
     if _kernrec_applies(step, setup_profile) or _fnrec_applies(step, setup_profile):
         return max(
             math.ceil(minutes * RECORDING_TIMEOUT_FACTOR[setup_profile]),
