@@ -476,8 +476,10 @@ def plan(
     def timing_key(entry: Dict, file: str) -> Optional[Tuple[str, str]]:
         """The command's own label; then its old 80-character one, if no other
         current command shares it and main hasn't timed it in full since;
-        then, if this command alone runs the file, the one label main timed
-        the file under (a PR that edits the command keeps main's timings)."""
+        then, if this command alone runs the file, the slowest label main
+        timed the file under (a PR that edits the command keeps main's
+        timings): an overestimate costs a shard, an underestimate times the
+        job out."""
         key = (entry.get("span_label") or command_preview(entry["command"]), file)
         if key in file_seconds:
             return key
@@ -503,8 +505,10 @@ def plan(
                 for other in historical
             )
         ]
-        if commands_per_file[file] == 1 and len(historical) == 1:
-            return (historical[0], file)
+        if commands_per_file[file] == 1 and historical:
+            return max(
+                ((label, file) for label in historical), key=file_seconds.__getitem__
+            )
         return None
 
     keys = {
