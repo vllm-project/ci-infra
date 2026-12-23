@@ -1169,3 +1169,55 @@ def test_the_pin_uses_the_name_ci_select_reads():
     )
     with open(selector) as f:
         assert f'"{selector_gate.FNREC_COMMIT_ENV}"' in f.read()
+
+
+def test_shared_kernel_selection_keeps_amd_coverage(pr_config, monkeypatch):
+    monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "on")
+    pr_config.update(
+        run_all=True,
+        select_kernel_modules=True,
+        list_file_diff=["cmake/kernels/common.cmake"],
+    )
+    monkeypatch.setattr(selector_gate, "run_ci_select", _emission(["test-b"]))
+    record = pg._selector_decision(_steps_with_mirrors())
+    assert record["applied"] and not record["amd_applied"]
+    assert pr_config["run_all"] and record["selector_keys"] == ["test-b"]
+
+
+def test_kernel_module_selector_failure_keeps_run_all(pr_config, monkeypatch):
+    pr_config.update(
+        run_all=True,
+        select_kernel_modules=True,
+        list_file_diff=["cmake/kernels/common.cmake"],
+    )
+
+    def fail(**kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(selector_gate, "run_ci_select", fail)
+    steps = _steps_with_mirrors()
+    record = pg._selector_decision(steps)
+    assert not record["applied"] and "offline" in record["fallback"]
+    assert all(
+        buildkite_step._step_should_run(s, pr_config["list_file_diff"])
+        for s in steps
+        if not s.optional
+    )
+
+
+def test_cuda_module_decline_preserves_cuda_only_run_all(pr_config, monkeypatch):
+    monkeypatch.setenv(selector_gate.SELECTOR_AMD_ENV_VAR, "on")
+    pr_config.update(
+        run_all=True,
+        cuda_only_run_all=True,
+        select_kernel_modules=True,
+        list_file_diff=["cmake/kernels/cuda/misc.cmake"],
+    )
+    monkeypatch.setattr(
+        selector_gate,
+        "run_ci_select",
+        _emission([], omit=True, reason="run-all: flags"),
+    )
+    record = pg._selector_decision(_steps_with_mirrors())
+    assert not record["applied"]
+    assert pr_config.get("selector_step_keys") is None

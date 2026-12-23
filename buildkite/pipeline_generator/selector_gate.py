@@ -162,7 +162,7 @@ def skip_reason(
         return "AITER nightly build (runs every AMD step)"
     if global_config.get("rocm_tot") == "1":
         return "ROCm tip-of-tree build (runs every AMD step)"
-    if global_config.get("run_all"):
+    if global_config.get("run_all") and not global_config.get("select_kernel_modules"):
         return "run-all build (label or run_all_patterns)"
     if global_config.get("only_step_keys") is not None:
         return "steps named explicitly by VLLM_CI_ONLY_STEP_KEYS"

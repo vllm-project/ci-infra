@@ -15,6 +15,10 @@ PLATFORM_ENV_VAR = "VLLM_CI_PLATFORM"
 STEP_KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
+# ROCm modules keep the AMD pipeline's own selection rules.
+KERNEL_MODULE = re.compile(r"cmake/kernels/(?:common|cuda/[\w-]+)\.cmake$")
+
+
 class GlobalConfig(TypedDict):
     name: str
     github_repo_name: str
@@ -32,6 +36,7 @@ class GlobalConfig(TypedDict):
     aiter_nightly: Optional[str] = "0"
     rocm_tot: Optional[str] = "0"
     run_all: bool = False
+    select_kernel_modules: bool = False
     # run_all comes only from cuda_only_run_all_patterns files: AMD steps skip it.
     cuda_only_run_all: bool = False
     # Like run_all, but runs only the AMD steps. For files that do not trigger
@@ -107,6 +112,20 @@ def init_global_config(pipeline_config_path: str):
         pr_labels, list_file_diff, run_all_patterns, run_all_exclude_patterns
     ) or bool(batch_info and batch_info.get("overflow_run_all"))
 
+    # Keep run_all intact for legacy scheduling, including selector failures.
+    # Only an ordinary path match can be delegated, never a forced full run.
+    select_kernel_modules = (
+        run_all
+        and pipeline_config["name"] == "vllm_ci"
+        and not batch_info
+        and not _should_run_all(
+            pr_labels,
+            list_file_diff,
+            run_all_patterns,
+            (run_all_exclude_patterns or []) + [KERNEL_MODULE.pattern],
+        )
+    )
+
     config = GlobalConfig(
         name=pipeline_config["name"],
         github_repo_name=pipeline_config["github_repo_name"],
@@ -125,6 +144,7 @@ def init_global_config(pipeline_config_path: str):
         aiter_nightly=aiter_nightly,
         rocm_tot=rocm_tot,
         run_all=run_all,
+        select_kernel_modules=select_kernel_modules,
         cuda_only_run_all=run_all
         and not bool(batch_info and batch_info.get("overflow_run_all"))
         and not _should_run_all(
