@@ -3225,10 +3225,110 @@ def test_rust_file_keeps_env_keyed_steps(state):
     runs on rust changes."""
     from ci_selector.handwritten import RUST_GATE_ENV_VARS
 
-    gate_steps = state.keys.steps_running(set(RUST_GATE_ENV_VARS))
+    gate_steps = state.keys.steps_running({f"{v}=1" for v in RUST_GATE_ENV_VARS})
     assert gate_steps, "no step exports the rust gates; leg 1 is dead"
     sel = select(state, ["rust/src/server/src/lib.rs"])
     assert gate_steps & state.auto_step_ids <= set(sel.selected)
+
+
+def _rust_change_selects(state, commands, env):
+    """Whether a rust change selects one step with these yaml commands and env,
+    mapped and indexed the way RepoState.build does it."""
+    import dataclasses
+
+    from ci_selector.codemap.classify import _classify_rust
+    from ci_selector.codemap.pipeline.scripts import scan_script
+    from ci_selector.codemap.pipeline.step import Step
+    from ci_selector.codemap.pipeline.targets import console_scripts, map_step
+    from ci_selector.codemap.registered_names import KeyIndex
+    from ci_selector.codemap.state import PipelineData
+
+    config = state.pipelines[0].config
+    step = Step(
+        pipeline=config.name,
+        source_file=".buildkite/test_areas/entrypoints.yaml",
+        label="Rust gate probe",
+        key="rust-gate-probe",
+        group=None,
+        commands=commands,
+        source_file_dependencies=None,
+        env=env,
+    )
+    targets = {
+        step.step_id: map_step(
+            state.repo, step, scan_script, console_scripts(state.repo)
+        )
+    }
+    keys = KeyIndex.build(
+        state.repo, state.full, [PipelineData(config, [step], targets)]
+    )
+    probe = dataclasses.replace(state, keys=keys, auto_step_ids={step.step_id})
+    claim = _classify_rust(probe, "rust/src/server/src/lib.rs")
+    return step.step_id in claim.step_ids
+
+
+@pytest.mark.parametrize(
+    ("commands", "env", "selected"),
+    [
+        pytest.param(
+            ["pytest -v -s tests/entrypoints/openai"],
+            {"VLLM_USE_RUST_FRONTEND": "0"},
+            False,
+            id="env-0",
+        ),
+        pytest.param(
+            [
+                "export VLLM_USE_RUST_FRONTEND=0 && pytest -v -s tests/entrypoints/openai"
+            ],
+            {},
+            False,
+            id="export-0",
+        ),
+        pytest.param(
+            ["pytest -v -s tests/entrypoints/openai"],
+            {"VLLM_USE_RUST_FRONTEND": "1"},
+            True,
+            id="env-1",
+        ),
+        pytest.param(
+            [
+                "export VLLM_USE_RUST_FRONTEND=1",
+                "pytest -v -s tests/entrypoints/openai",
+            ],
+            {},
+            True,
+            id="export-1",
+        ),
+        pytest.param(
+            [
+                "export VLLM_USE_RUST_FRONTEND=0",
+                "pytest -v -s tests/entrypoints/openai",
+                "VLLM_USE_RUST_FRONTEND=1 pytest -v -s tests/entrypoints/openai",
+            ],
+            {},
+            True,
+            id="0-then-1",
+        ),
+        pytest.param(
+            ["cargo test --manifest-path rust/Cargo.toml"],
+            {"VLLM_USE_RUST_FRONTEND": "0"},
+            True,
+            id="env-0-and-rust-path",
+        ),
+        pytest.param(
+            ["VLLM_USE_RUST_BENCH=1 vllm bench serve --model facebook/opt-125m"],
+            {"VLLM_USE_RUST_FRONTEND": "0"},
+            True,
+            id="env-0-and-bench-gate",
+        ),
+    ],
+)
+def test_rust_frontend_pinned_to_0_is_not_a_rust_step(state, commands, env, selected):
+    """vllm#72769 defaults VLLM_USE_RUST_FRONTEND to auto and pins the Python
+    frontend's e2e steps to 0. Naming the gate only to pin it off runs no rust
+    code, so a rust change must not pull those steps in; anything else in the
+    step that runs rust still counts."""
+    assert _rust_change_selects(state, commands, env) is selected
 
 
 def test_image_union_exempt_membership(state):

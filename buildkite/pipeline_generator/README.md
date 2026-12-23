@@ -68,7 +68,8 @@ amd_run_all_patterns:
   - "docker/Dockerfile.rocm_base"
 
 # Optional. List of regex patterns to exclude from amd_run_all_patterns checks.
-# run_all_exclude_patterns does not apply here.
+# run_all_exclude_patterns does not apply here. A step or its mirror.amd block
+# can add its own with amd_run_all_exclude_patterns.
 amd_run_all_exclude_patterns:
   - "csrc/cpu/"
 
@@ -80,6 +81,25 @@ repositories:
   main: "vllm-ci-postmerge-repo"    # Used for main branch builds
   premerge: "vllm-ci-test-repo"     # Used for PR/pre-merge builds
 ```
+
+## B300 HAMi mirrors
+
+Add a `b300` entry beside any existing mirrors on a keyed, single-GPU
+`b200-k8s` or `h100` step. Set the per-GPU memory limit in MiB.
+
+```yaml
+  mirror:
+    b300:
+      label: ":nvidia: (B300) Example kernels"
+      gpu_memory_mib: 4096
+```
+
+On upstream vLLM non-PR `main` builds outside Torch nightly, this adds
+`b300-<original-key>` on `b300-k8s-hami`. The mirror follows the original
+job's selection, commands, dependencies and timeout. It runs without
+automatic sharding or selector recording. The original job and other
+mirrors keep their settings. Retry a mirror by its generated key with
+`VLLM_CI_ONLY_STEP_KEYS`. Remove the YAML entry to stop generating it.
 
 ## Jobs that are not selected
 
@@ -178,6 +198,7 @@ The generator relies on several environment variables, typically provided by Bui
     * Pushes the image to `rocm/vllm-dev`, never `rocm/vllm-ci`.
     * Turns off the selector recorders (`VLLM_CI_KERNREC`, `VLLM_CI_KERNREC_AMD`, `VLLM_CI_FNREC`).
     * Generation fails with `TORCH_NIGHTLY` or `VLLM_CI_PLATFORM=cuda`, on a vLLM checkout without `.buildkite/scripts/rocm/build.sh`, or if a kept step depends on a dropped one.
+* `ROCM_TOT`: Set to "1" to test vLLM on the newest ROCm nightly wheels (TheRock), picked by vLLM's `.buildkite/scripts/rocm/select_rocm_nightly.py`. Same rules as `AITER_NIGHTLY`, but keeps the GPU jobs on every AMD arch (MI250 included), and fails generation on a vLLM checkout without that script.
 * `RUN_ALL`: Set to "1" to force run all steps.
 * `VLLM_CI_IMAGES_STEP`: The key of the step that runs `pipeline-generator --images_only` beside bootstrap. Set on bootstrap, so it leaves the early images to that step (see "Image builds start before the test selector").
 * `VLLM_CI_EARLY_IMAGE_UPLOAD`: Set to "0" to upload the whole pipeline at once, early images included.
@@ -187,13 +208,19 @@ The generator relies on several environment variables, typically provided by Bui
 * `VLLM_CI_KERNREC`: Set to "1" to load the kernel-launch recorder (`buildkite/ci_selector/recorders/kernrec`) into every CUDA process of every GPU step and upload its `.kernrec/**` output as job artifacts. Off by default; meant for nightly and post-merge builds that feed the test selector.
 * `VLLM_CI_KERNREC_AMD`: Set to "1" to do the same on AMD steps with the ROCm backend. Independent of `VLLM_CI_KERNREC`: either backend can be recorded alone.
 * `VLLM_CI_FNREC`: Set to "1" to load the Python function recorder (`buildkite/ci_selector/recorders/fnrec`) into every Python process of every step, writing to its own `.fnrec/<job-id>`. Off by default; independent of `VLLM_CI_KERNREC`, same audience.
+* `VLLM_CI_MAIN_BATCH`: Set to "1" on an hourly scheduled `main` build to batch all commits merged since the previous batched build into one run.
+    * Resolves the exclusive base commit from `VLLM_CI_MAIN_BATCH_BASE` (explicit override), else the S3 cursor at `s3://${VLLM_CI_MAIN_BATCH_BUCKET:-vllm-ci-selector}/<pipeline>/main-batch/latest.json`, else a lookback window (`VLLM_CI_MAIN_BATCH_WINDOW_MINUTES`, default 60, with a floor of `HEAD~1` on first run).
+    * Runs `ci-select batch` (loading `fnrec` and `kernrec` once) and legacy rules per commit across `base..HEAD`, schedules the union of selected tests once at `HEAD`, annotates the Buildkite build with the commits/PRs and per-step PR attribution, and uploads `.buildkite/batch_attribution.json`.
+    * Skips CI cleanly when no new commits merged since the last batch; for a docs-only batch, skips images/tests and only advances the S3 cursor via `record-main-batch-cursor` on `small_cpu_queue_postmerge` (monotonically forward-only, `concurrency: 1`).
+    * Caps per-commit selection at `VLLM_CI_MAIN_BATCH_MAX_COMMITS` (default 100); larger batches fail open to `run_all`.
+    * Inactive on PR builds, non-`main` branches, and full/nightly builds (`RUN_ALL=1`, `NIGHTLY=1`, `TORCH_NIGHTLY=1`, `AITER_NIGHTLY=1`, `ROCM_TOT=1`, `VLLM_CI_ONLY_STEP_KEYS`).
 * `VLLM_CI_ONLY_STEP_KEYS`: A non-empty JSON array of stable step keys. When
     set, the generator emits those steps and their transitive dependencies,
     ignoring normal source-file selection. Generated AMD mirror keys such as
     `amd-multi-modal-processor` are accepted and select only the mirror plus
     its AMD dependencies. Unknown keys fail generation. With
     `AITER_NIGHTLY=1`, so does a key for a step the AITER nightly does not
-    run, such as a CUDA or MI250 job.
+    run, such as a CUDA or MI250 job; with `ROCM_TOT=1`, a CUDA job.
 
 Kubernetes-backed test jobs read `BUILDKITE_ANALYTICS_TOKEN` from the
 `buildkite-analytics-token-secret` Secret's `token` key when it is available.

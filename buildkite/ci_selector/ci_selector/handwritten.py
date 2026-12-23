@@ -41,8 +41,8 @@ from global_config import ONLY_STEP_KEYS_ENV_VAR
 # device string -> family, by prefix (covers sized variants: h200_35gb,
 # b200-k8s, dgx-spark, mi300_4).
 FAMILY_DEVICE_PREFIXES: dict[str, tuple[str, ...]] = {
-    "cuda": ("h100", "h200", "a100", "b200", "gh200", "dgx"),
-    "amd": ("mi",),
+    "cuda": ("h100", "h200", "a100", "b200", "b300", "gb300", "gh200", "dgx"),
+    "amd": ("mi", "gfx"),
     "tpu": ("tpu",),
     # A prefix, so intel_gpu_k8s (the same Arc B70 cards, scheduled through
     # Kubernetes) and any later intel_gpu_* queue land in the family.
@@ -485,6 +485,8 @@ KNOWN_STEP_FIELDS = {
     # Runtime sharding: splits the step's own tests across jobs at build time
     # without changing which tests run, so selection needs nothing from it.
     "automatic_shard",
+    # Narrows amd_run_all for an AMD step; selection needs nothing from it.
+    "amd_run_all_exclude_patterns",
     # Buildkite built-in, absent from the generator's Step model, so it is
     # dropped before reaching a command. Governs ordering after a failure.
     "allow_dependency_failure",
@@ -535,14 +537,17 @@ MIRROR_OVERRIDABLE = {
     # Only splits a mirror job into shards. Whether the job runs, and which
     # tests it runs, never read it, so selection needs nothing from it.
     "automatic_shard",
+    "amd_run_all_exclude_patterns",
 }
 
 # The env var the generator reads. Absent means "your rules"; present means
 # "exactly these, plus what they depend on". Imported, not copied.
 ONLY_STEP_KEYS_ENV = ONLY_STEP_KEYS_ENV_VAR
 
-# The opt-in gates for the rust binary: vllm-rs never launches unless one is
-# set, so a step that exports one runs rust code.
+# The gates for the rust binary: a step that sets one runs rust code, except
+# VLLM_USE_RUST_FRONTEND=0, which pins the Python frontend. Unset means auto
+# since vllm#72769 and may launch vllm-rs too; those steps are left to main's
+# builds rather than run on every rust change.
 # Update when: vllm/envs.py renames the gates or grows a third.
 # Guard: tests/test_handwritten.py::test_rust_gate_env_vars_exist.
 RUST_GATE_ENV_VARS = ("VLLM_USE_RUST_FRONTEND", "VLLM_USE_RUST_BENCH")

@@ -96,7 +96,11 @@ def test_4gpu_l4_step_uses_k8s_plugin():
     assert container["securityContext"]["allowPrivilegeEscalation"] is False
     assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
     env = {entry["name"]: entry for entry in container["env"]}
-    assert "HF_TOKEN" not in env
+    assert env["HF_TOKEN"]["valueFrom"]["secretKeyRef"] == {
+        "name": "hf-readonly-token",
+        "key": "token",
+        "optional": True,
+    }
     assert "BUILDKITE_ANALYTICS_TOKEN" not in env
     assert env["HF_HOME"]["value"] == "/fsx/hf_cache"
 

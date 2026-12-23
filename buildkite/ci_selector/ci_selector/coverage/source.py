@@ -120,10 +120,25 @@ def fetch_kernel_evidence(table_path: Path | None = None, map_path: Path | None 
     return KernelEvidence(table, symbol_map)
 
 
+def _safe_fetch_kernel_evidence(
+    table_path: Path | None = None,
+    map_path: Path | None = None,
+    *,
+    label: str = "cuda",
+):
+    try:
+        return fetch_kernel_evidence(table_path, map_path)
+    except Exception as exc:  # noqa: BLE001 - isolate each backend's record
+        from .kernels import KernelEvidence, KernelTable, SymbolMap
+
+        why = f"{label} kernel record unusable ({type(exc).__name__}: {exc})"
+        return KernelEvidence(KernelTable(None, why), SymbolMap(None, unavailable=why))
+
+
 def fetch_kernel_records(table_path: Path | None = None, map_path: Path | None = None):
     """Load CUDA and ROCm independently, or one explicitly configured pair."""
     if table_path is not None or map_path is not None:
-        return [fetch_kernel_evidence(table_path, map_path)]
+        return [_safe_fetch_kernel_evidence(table_path, map_path, label="configured")]
     rocm_table = Path(
         os.environ.get(
             "CI_SELECTOR_ROCM_KERNEL_TABLE", COVERAGE_DIR / "kernel_table.rocm.json.gz"
@@ -135,4 +150,6 @@ def fetch_kernel_records(table_path: Path | None = None, map_path: Path | None =
             COVERAGE_DIR / "kernel_symbol_map.rocm.json.gz",
         )
     )
-    return [fetch_kernel_evidence(), fetch_kernel_evidence(rocm_table, rocm_map)]
+    cuda = _safe_fetch_kernel_evidence(label="cuda")
+    rocm = _safe_fetch_kernel_evidence(rocm_table, rocm_map, label="rocm")
+    return [cuda, rocm]

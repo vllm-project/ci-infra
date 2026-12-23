@@ -140,8 +140,9 @@ def rocm_build_layout() -> bool:
 
 def rocm_ci_repo() -> str:
     """The trust rule: only non-PR builds of vllm-project/vllm main, not the
-    AITER nightly, write rocm/vllm-ci. A build triggered from another build is
-    excluded: a PR job can upload a trigger step with any branch and commit."""
+    AITER or ROCm nightly, write rocm/vllm-ci. A build triggered from another
+    build is excluded: a PR job can upload a trigger step with any branch and
+    commit."""
     repo = os.getenv("BUILDKITE_REPO", "")
     trusted = (
         os.getenv("BUILDKITE_PULL_REQUEST") == "false"
@@ -150,6 +151,7 @@ def rocm_ci_repo() -> str:
         and not os.getenv("BUILDKITE_TRIGGERED_FROM_BUILD_ID")
         and re.search(r"[/:]vllm-project/vllm(\.git)?$", repo)
         and os.getenv("AITER_NIGHTLY") != "1"
+        and os.getenv("ROCM_TOT") != "1"
     )
     return "rocm/vllm-ci" if trusted else "rocm/vllm-dev"
 
@@ -204,17 +206,14 @@ AMD_DEVICE_CONFIGS = {
     DeviceType.AMD_MI300_2.value: AmdDeviceConfig(AgentQueue.AMD_MI300_2, 2, "gfx942"),
     DeviceType.AMD_MI300_4.value: AmdDeviceConfig(AgentQueue.AMD_MI300_4, 4, "gfx942"),
     DeviceType.AMD_MI300_8.value: AmdDeviceConfig(AgentQueue.AMD_MI300_8, 8, "gfx942"),
-    # Temporary: MI300 DPX steps run on the full-GPU MI300 1/2/4 queues (same in
-    # test-template-amd.j2). To revert, restore AMD_MI300_DPX with uses_dra and
-    # gpu_size_tag here and the amd_mi300_dpx + gpu_size agents there (#952).
     DeviceType.AMD_MI300_DPX.value: AmdDeviceConfig(
-        AgentQueue.AMD_MI300_1, 1, "gfx942"
+        AgentQueue.AMD_MI300_DPX, 1, "gfx942", uses_dra=True, gpu_size_tag=True
     ),
     DeviceType.AMD_MI300_DPX_2.value: AmdDeviceConfig(
-        AgentQueue.AMD_MI300_2, 2, "gfx942"
+        AgentQueue.AMD_MI300_DPX, 2, "gfx942", uses_dra=True, gpu_size_tag=True
     ),
     DeviceType.AMD_MI300_DPX_4.value: AmdDeviceConfig(
-        AgentQueue.AMD_MI300_4, 4, "gfx942"
+        AgentQueue.AMD_MI300_DPX, 4, "gfx942", uses_dra=True, gpu_size_tag=True
     ),
     DeviceType.AMD_MI325_1.value: AmdDeviceConfig(AgentQueue.AMD_MI325_1, 1, "gfx942"),
     DeviceType.AMD_MI325_2.value: AmdDeviceConfig(AgentQueue.AMD_MI325_2, 2, "gfx942"),
@@ -227,6 +226,13 @@ AMD_DEVICE_CONFIGS = {
     DeviceType.AMD_MI355_2.value: AmdDeviceConfig(AgentQueue.AMD_MI355_2, 2, "gfx950"),
     DeviceType.AMD_MI355_4.value: AmdDeviceConfig(AgentQueue.AMD_MI355_4, 4, "gfx950"),
     DeviceType.AMD_MI355_8.value: AmdDeviceConfig(AgentQueue.AMD_MI355_8, 8, "gfx950"),
+    DeviceType.AMD_GFX1151.value: AmdDeviceConfig(AgentQueue.AMD_GFX1151, 1, "gfx1151"),
+    DeviceType.AMD_GFX1201.value: AmdDeviceConfig(AgentQueue.AMD_GFX1201, 1, "gfx1201"),
+}
+
+AMD_RDNA_LABEL_TAGS = {
+    DeviceType.AMD_GFX1151.value: "Strix Halo",
+    DeviceType.AMD_GFX1201.value: "R9700",
 }
 
 
@@ -273,6 +279,23 @@ def valid_amd_gpu_devices() -> List[str]:
     return list(AMD_DEVICE_CONFIGS)
 
 
+# The vLLM script each AMD nightly needs; without it the nightly would test the pinned stack.
+AMD_NIGHTLY_SCRIPTS = {
+    "AITER_NIGHTLY": ".buildkite/scripts/rocm/build.sh",
+    "ROCM_TOT": ".buildkite/scripts/rocm/select_rocm_nightly.py",
+}
+
+
+def amd_nightly(config: dict) -> Optional[str]:
+    """The flag of the scheduled AMD nightly this build is, if any: the newest
+    ROCm (ROCM_TOT) or AITER (AITER_NIGHTLY)."""
+    if config.get("rocm_tot") == "1":
+        return "ROCM_TOT"
+    if config.get("aiter_nightly") == "1":
+        return "AITER_NIGHTLY"
+    return None
+
+
 def runs_in_aiter_nightly(device: Optional[str]) -> bool:
     """AMD build steps, and GPU jobs on an AITER arch."""
     if _device_value(device) == DeviceType.AMD_CPU.value:
@@ -292,8 +315,11 @@ _LABEL_HARDWARE_PREFIX = re.compile(r"^:[a-z0-9_+-]+: \([^)]*\) ")
 def get_amd_label_tag(device: Optional[str]) -> str:
     """The hardware tag of an AMD GPU label: "<FAMILY> DPX" for any *_dpx*
     device ("mi300_dpx" -> "MI300 DPX", "mi300_dpx_2" -> "MI300 DPX"), else the
-    pool's family ("mi300_1" -> "MI300"); empty for non-GPU devices."""
+    pool's family ("mi300_1" -> "MI300"); the product name for an RDNA device
+    ("gfx1201" -> "R9700"); empty for non-GPU devices."""
     value = _device_value(device) or ""
+    if value in AMD_RDNA_LABEL_TAGS:
+        return AMD_RDNA_LABEL_TAGS[value]
     if not value.startswith("mi"):
         return ""
     parts = value.split("_")
@@ -622,8 +648,12 @@ def build_amd_step_options(
             # The per-build image holds /vllm-workspace; an emptyDir would hide it.
             pod = plugins[0]["kubernetes"]["podSpecPatch"]
             vm = pod["containers"][0]["volumeMounts"]
-            pod["containers"][0]["volumeMounts"] = [m for m in vm if m["name"] != AMD_NATIVE_WORKSPACE_VOLUME]
-            pod["volumes"] = [v for v in pod["volumes"] if v["name"] != AMD_NATIVE_WORKSPACE_VOLUME]
+            pod["containers"][0]["volumeMounts"] = [
+                m for m in vm if m["name"] != AMD_NATIVE_WORKSPACE_VOLUME
+            ]
+            pod["volumes"] = [
+                v for v in pod["volumes"] if v["name"] != AMD_NATIVE_WORKSPACE_VOLUME
+            ]
 
     if no_plugin:
         env = dict(extra_env or {}) or None
@@ -682,10 +712,37 @@ def _redefined_keys(
 def _diff_base_ref() -> Optional[str]:
     """The commit get_list_file_diff diffs against."""
     global_config = get_global_config()
+    batch = global_config.get("main_batch")
+    if batch and batch.get("base_commit"):
+        return batch["base_commit"]
     if global_config["branch"] == "main":
         return "HEAD~1"
     merge_base = global_config.get("merge_base_commit")
     return merge_base.strip() if merge_base else None
+
+
+@lru_cache(maxsize=None)
+def changed_step_keys_between(
+    path: str, base_ref: Optional[str], head_ref: Optional[str]
+) -> Optional[FrozenSet[str]]:
+    """`changed_step_keys` between two commits (for per-commit batch attribution)."""
+    if not base_ref or not head_ref:
+        return None
+    base = subprocess.run(
+        ["git", "show", f"{base_ref}:{path}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    head = subprocess.run(
+        ["git", "show", f"{head_ref}:{path}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if base.returncode == 0 and head.returncode == 0:
+        return changed_step_keys(base.stdout, head.stdout)
+    return None
 
 
 @lru_cache(maxsize=None)

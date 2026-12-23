@@ -1,8 +1,12 @@
 import copy
+import functools
+import subprocess
+from typing import Optional
 
 from constants import DeviceType
 from plugin.analytics import get_buildkite_analytics_token_env
-from step import Step
+from plugin.hf_token import get_hf_readonly_token_env
+from step import HamiMirrorStep, Step
 
 HF_HOME = "/root/.cache/huggingface"
 
@@ -78,6 +82,7 @@ h100_plugin_template = {
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": HF_HOME},
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -85,8 +90,12 @@ h100_plugin_template = {
             "volumes": [
                 {"name": "devshm", "emptyDir": {"medium": "Memory"}},
                 {
+                    # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+                    # (~50-100 GiB free after container images), so disk-backed emptyDir
+                    # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+                    # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
                     "name": "hf-cache",
-                    "emptyDir": {},
+                    "emptyDir": {"medium": "Memory"},
                 },
             ],
         }
@@ -167,7 +176,16 @@ b200_plugin_template = {
                     "env": [
                         {"name": "VLLM_USAGE_SOURCE", "value": "ci-test"},
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
+                        # Isolated B200 pods run with hostNetwork=False, so the
+                        # host-netns RoCEv2 Ethernet NIC (mlx5_12) has no valid
+                        # GID in the pod netns and breaks NCCL GIN / UCX. Pin
+                        # both transports to the node-local full-PKey IB HCA
+                        # (mlx5_0) so single-node DeepEP v2 and NIXL work
+                        # without host networking.
+                        {"name": "NCCL_IB_HCA", "value": "=mlx5_0"},
+                        {"name": "UCX_NET_DEVICES", "value": "mlx5_0:1,eth0,lo"},
                         {"name": "HF_HOME", "value": "/raid/hf_cache"},
+                        get_hf_readonly_token_env(),
                         get_buildkite_analytics_token_env(),
                     ],
                 }
@@ -271,6 +289,7 @@ l4_plugin_template = {
                         {"name": "NCCL_CUMEM_HOST_ENABLE", "value": "0"},
                         {"name": "HF_HOME", "value": "/fsx/hf_cache"},
                         {"name": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
+                        get_hf_readonly_token_env(),
                     ],
                     "securityContext": {
                         "allowPrivilegeEscalation": False,
@@ -359,6 +378,139 @@ intel_gpu_k8s_plugin_template = {
 }
 
 
+# GPU-sharing pilot: B200 step key -> HAMi GPU memory quota in MiB. These steps
+# run as a share of one card on the HAMi node (labelled gpu=on, tainted
+# nvidia.com/gpu=hami) instead of taking a whole card. For engines requiring
+# 92% free at startup, the quota must be at least 12.5x what earlier tests
+# still hold (about 1.4 GiB for Miscellaneous Kernels after vllm#74633).
+# shortcut: a hand list for one node; move the quota into the step config if
+# the pilot is extended.
+HAMI_GPUMEM_MIB = {
+    "v1-attention-b200": 24576,
+    "kernels-root-misc-test-b200": 24576,
+    "kimi-k3-unit-tests-b200": 6144,
+    "kernels-mhc-test-b200": 4096,
+    "kernels-b200": 49152,
+    "deepseek-v4-kernel-test-b200": 8192,
+    "kernels-minimax-m3-attention-b200": 8192,
+    "fusion-and-compile-unit-tests-2xb200": 8192,
+    "kernels-fusedmoe-layer-test-2-b200s": 16384,
+    "fusion-e2e-tp2-b200": 24576,
+    "preload-mooncake-store-2xb200": 32768,
+    "nemotron-shortcut-unit-tests-b200": 18432,
+}
+
+# Steps whose quota was staged on more than one GPU, with that GPU count. Every
+# other listed step was staged on one. A step whose GPU count changes keeps
+# whole cards until it is staged again.
+HAMI_GPUS = {
+    "kernels-fusedmoe-layer-test-2-b200s": 2,
+    "fusion-e2e-tp2-b200": 2,
+    "preload-mooncake-store-2xb200": 2,
+    "nemotron-shortcut-unit-tests-b200": 2,
+}
+
+# Per-device limits in MiB, keyed by the step and its tested GPU count.
+HAMI_GPUMEM_MIB_H100 = {
+    ("v1-attention-h100-mi300", 1): 10240,
+    ("fusion-e2e-tp2-quick-h100", 2): 19456,
+    ("kernels-deepgemm-test-h100", 1): 19456,
+    ("deepseek-v4-kernel-test-h100", 1): 12288,
+    ("distributed-compile-unit-tests-2xh100", 2): 4096,
+    ("kernels-minimax-reduce-rms-test-2-gpus", 2): 2048,
+    ("replayssm-e2e", 1): 26624,
+    ("replayssm-e2e-tp2", 2): 24576,
+    ("kernels-fusedmoe-layer-test-2-h100s", 2): 13312,
+    ("deepseek-shardq-sequence-parallel", 2): 13312,
+}
+
+# Older PRs, release branches and bisects lack these test-memory fixes and
+# would fail at collection (ReplaySSM 40 GB gate) or startup (ShardQ
+# 0.1 * 13 GiB KV cache). Retire each entry once builds no longer target
+# pre-fix checkouts.
+_REPLAYSSM_MEMORY_GATE_FIX = "45fe6b1aba65b357fa2b920860aee1ac323965f3"  # vllm#74976
+_SHARDQ_FIXED_KV_CACHE_FIX = "52ba6222983c6400ad8c3374dd4c8dc17b88e116"  # vllm#74977
+_H100_REQUIRED_COMMITS = {
+    "replayssm-e2e": _REPLAYSSM_MEMORY_GATE_FIX,
+    "replayssm-e2e-tp2": _REPLAYSSM_MEMORY_GATE_FIX,
+    "deepseek-shardq-sequence-parallel": _SHARDQ_FIXED_KV_CACHE_FIX,
+}
+
+
+@functools.lru_cache(maxsize=None)
+def _head_includes_commit(commit: str) -> bool:
+    try:
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+            check=True,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # Missing or shallow history cannot establish that the fix is present.
+        return False
+    return True
+
+
+def h100_hami_quota_mib(step: Step) -> Optional[int]:
+    """Return the quota only for the listed H100 configuration.
+
+    A step that gets no k8s plugin (``no_plugin``, multi-node or a ``:docker:``
+    label; see ``buildkite_step``) cannot carry the HAMi pod fields, so it keeps
+    its whole-card queue. An explicit zero GPU count is not a one-GPU share.
+    Steps whose quota relies on a vLLM test fix keep whole cards on checkouts
+    that do not include that commit.
+    """
+    if step.device != DeviceType.H100:
+        return None
+    if step.no_plugin or (step.num_nodes and step.num_nodes >= 2):
+        return None
+    if step.label.startswith(":docker:"):
+        return None
+    num_devices = 1 if step.num_devices is None else step.num_devices
+    quota_mib = HAMI_GPUMEM_MIB_H100.get((step.key, num_devices))
+    if quota_mib is None:
+        return None
+    required_commit = _H100_REQUIRED_COMMITS.get(step.key)
+    if required_commit is not None and not _head_includes_commit(required_commit):
+        return None
+    return quota_mib
+
+
+# Older PRs still run the memory-heavy FlexAttention and MXFP4 MoE tests.
+# Retire this fallback once builds no longer target pre-vllm#74633 checkouts.
+_KERNEL_TEST_MEMORY_FIX = "e871157ce04b2c15276c12f5678fc910ed8fdfe2"
+_PRE_FIX_KERNEL_QUOTAS_MIB = {
+    "kernels-root-misc-test-b200": 73728,
+    "kernels-b200": 90000,
+}
+
+
+def _b200_hami_quota_mib(key: str) -> int:
+    if key in _PRE_FIX_KERNEL_QUOTAS_MIB and not _head_includes_commit(
+        _KERNEL_TEST_MEMORY_FIX
+    ):
+        return _PRE_FIX_KERNEL_QUOTAS_MIB[key]
+    return HAMI_GPUMEM_MIB[key]
+
+
+def uses_b200_hami(step: Step) -> bool:
+    """Whether `step` runs as a HAMi GPU share on the B200 sharing pool.
+
+    Args:
+        step: Pipeline step definition.
+
+    Returns:
+        True when `step` targets `b200-k8s`, is listed in `HAMI_GPUMEM_MIB`,
+        and requests the exact GPU count its quota was staged at.
+    """
+    return (
+        step.device == DeviceType.B200_K8S
+        and step.key in HAMI_GPUMEM_MIB
+        and (step.num_devices or 1) == HAMI_GPUS.get(step.key, 1)
+    )
+
+
 def get_k8s_plugin(step: Step, image: str):
     if step.device == DeviceType.INTEL_GPU_K8S:
         num_gpus = step.num_devices or 1
@@ -387,12 +539,29 @@ def get_k8s_plugin(step: Step, image: str):
         plugin = copy.deepcopy(nebius_h200_plugin_template)
     elif step.device == DeviceType.A100.value:
         plugin = copy.deepcopy(a100_plugin_template)
-    elif step.device == DeviceType.B200_K8S:
+    elif step.device == DeviceType.B200_K8S or isinstance(step, HamiMirrorStep):
         plugin = copy.deepcopy(b200_plugin_template)
     elif step.device == DeviceType.L4:
         plugin = copy.deepcopy(l4_plugin_template)
 
-    if step.device in (DeviceType.H100, DeviceType.B200_K8S):
+    if isinstance(step, HamiMirrorStep):
+        # The dedicated queue selects the cluster. Use public ECR and omit
+        # the B200 pool's host-specific RDMA settings.
+        pod = plugin["kubernetes"]["podSpec"]
+        pod.pop("imagePullSecrets")
+        pod["serviceAccountName"] = f"{step.target}-job"
+        pod["nodeSelector"] = {}
+        pod["schedulerName"] = "hami-scheduler"
+        command = pod["containers"][0]
+        command["securityContext"]["capabilities"] = {"drop": ["ALL"]}
+        command["env"] = [
+            entry
+            for entry in command["env"]
+            if entry["name"] not in ("NCCL_IB_HCA", "UCX_NET_DEVICES")
+        ]
+        command["resources"]["requests"] = {"cpu": "4", "memory": "16Gi"}
+        command["resources"]["limits"].update(cpu="24", memory="96Gi")
+    elif step.device in (DeviceType.H100, DeviceType.B200_K8S):
         image = image.replace(
             "public.ecr.aws",
             "936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache",
@@ -401,6 +570,43 @@ def get_k8s_plugin(step: Step, image: str):
     plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]["limits"][
         "nvidia.com/gpu"
     ] = step.num_devices or 1
+
+    if isinstance(step, HamiMirrorStep):
+        quota_mib = step.gpu_memory_mib
+    elif uses_b200_hami(step):
+        quota_mib = _b200_hami_quota_mib(step.key)
+    else:
+        quota_mib = h100_hami_quota_mib(step)
+        if quota_mib is not None:
+            # Account for the in-memory model cache and /dev/shm on shared pods.
+            num_gpus = step.num_devices or 1
+            resources = plugin["kubernetes"]["podSpec"]["containers"][0]["resources"]
+            resources["requests"] = {
+                "cpu": str(4 * num_gpus),
+                "memory": f"{32 * num_gpus}Gi",
+            }
+            resources["limits"].update(cpu=str(20 * num_gpus), memory="96Gi")
+
+    if quota_mib is not None:
+        # HAMi's webhook only handles Pods carrying this label.
+        metadata = plugin["kubernetes"].setdefault("metadata", {})
+        metadata.setdefault("labels", {})["vllm.ci/gpu-sharing"] = "hami"
+        pod_spec = plugin["kubernetes"]["podSpec"]
+        pod_spec.setdefault("nodeSelector", {})["gpu"] = "on"
+        # The GPU Operator and HAMi daemonsets already tolerate this taint key.
+        pod_spec.setdefault("tolerations", []).append(
+            {
+                "key": "nvidia.com/gpu",
+                "operator": "Equal",
+                "value": "hami",
+                "effect": "NoSchedule",
+            }
+        )
+        container = pod_spec["containers"][0]
+        container["resources"]["limits"]["nvidia.com/gpumem"] = quota_mib
+        container.setdefault("env", []).append(
+            {"name": "VLLM_CI_HAMI_GPUMEM_MIB", "value": str(quota_mib)}
+        )
 
     if step.device == DeviceType.L4:
         num_gpus = step.num_devices or 1

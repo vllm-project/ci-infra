@@ -1,11 +1,12 @@
 import json
 import os
 import re
-from typing import Dict, FrozenSet, List, Optional, TypedDict
+from typing import Any, Dict, FrozenSet, List, Optional, TypedDict
 
 import yaml
 
 from constants import Platform
+import main_batch
 from utils_lib.git_utils import get_merge_base_commit, get_list_file_diff, get_pr_labels
 
 
@@ -25,9 +26,11 @@ class GlobalConfig(TypedDict):
     pull_request: Optional[str] = None
     run_all_patterns: Optional[List[str]] = None
     run_all_exclude_patterns: Optional[List[str]] = None
+    cuda_only_run_all_patterns: Optional[List[str]] = None
     nightly: Optional[str] = "0"
     torch_nightly: Optional[str] = "0"
     aiter_nightly: Optional[str] = "0"
+    rocm_tot: Optional[str] = "0"
     run_all: bool = False
     # run_all comes only from cuda_only_run_all_patterns files: AMD steps skip it.
     cuda_only_run_all: bool = False
@@ -43,6 +46,7 @@ class GlobalConfig(TypedDict):
     only_step_keys: Optional[FrozenSet[str]] = None
     platform: Optional[Platform] = None
     automatic_shard_default: bool = False
+    main_batch: Optional[Dict[str, Any]] = None
 
 
 config = None
@@ -68,15 +72,40 @@ def init_global_config(pipeline_config_path: str):
                 f"Invalid branch name: {branch}. Contains disallowed characters."
             )
     pull_request = os.getenv("BUILDKITE_PULL_REQUEST")
-    merge_base_commit = get_merge_base_commit()
-    list_file_diff = get_list_file_diff(branch, merge_base_commit)
+    commit = os.getenv("BUILDKITE_COMMIT")
+    nightly = os.getenv("NIGHTLY", "0")
+    torch_nightly = os.getenv("TORCH_NIGHTLY", "0")
+    aiter_nightly = os.getenv("AITER_NIGHTLY", "0")
+    rocm_tot = os.getenv("ROCM_TOT", "0")
+    only_step_keys = _parse_only_step_keys(os.getenv(ONLY_STEP_KEYS_ENV_VAR))
+
+    batch_info = None
+    if main_batch.is_active(
+        branch=branch,
+        pull_request=pull_request,
+        run_all_env=os.getenv("RUN_ALL") == "1",
+        nightly=nightly,
+        torch_nightly=torch_nightly,
+        aiter_nightly=aiter_nightly,
+        rocm_tot=rocm_tot,
+        only_step_keys=only_step_keys,
+    ):
+        batch_info = main_batch.resolve_batch(commit)
+        merge_base_commit = batch_info["base_commit"]
+        list_file_diff = list(batch_info["changed_files"])
+        if not commit:
+            commit = batch_info["head_commit"]
+    else:
+        merge_base_commit = get_merge_base_commit()
+        list_file_diff = get_list_file_diff(branch, merge_base_commit)
     pr_labels = get_pr_labels(pull_request, pipeline_config["github_repo_name"])
 
     run_all_patterns = pipeline_config.get("run_all_patterns", None)
     run_all_exclude_patterns = pipeline_config.get("run_all_exclude_patterns", None)
+    cuda_only_run_all_patterns = pipeline_config.get("cuda_only_run_all_patterns", None)
     run_all = _should_run_all(
         pr_labels, list_file_diff, run_all_patterns, run_all_exclude_patterns
-    )
+    ) or bool(batch_info and batch_info.get("overflow_run_all"))
 
     config = GlobalConfig(
         name=pipeline_config["name"],
@@ -85,22 +114,24 @@ def init_global_config(pipeline_config_path: str):
         registries=pipeline_config["registries"],
         repositories=pipeline_config["repositories"],
         branch=branch,
-        commit=os.getenv("BUILDKITE_COMMIT"),
+        commit=commit,
         pull_request=pull_request,
         docs_only_disable=os.getenv("DOCS_ONLY_DISABLE", "0"),
         run_all_patterns=run_all_patterns,
         run_all_exclude_patterns=run_all_exclude_patterns,
-        nightly=os.getenv("NIGHTLY", "0"),
-        torch_nightly=os.getenv("TORCH_NIGHTLY", "0"),
-        aiter_nightly=os.getenv("AITER_NIGHTLY", "0"),
+        cuda_only_run_all_patterns=cuda_only_run_all_patterns,
+        nightly=nightly,
+        torch_nightly=torch_nightly,
+        aiter_nightly=aiter_nightly,
+        rocm_tot=rocm_tot,
         run_all=run_all,
         cuda_only_run_all=run_all
+        and not bool(batch_info and batch_info.get("overflow_run_all"))
         and not _should_run_all(
             pr_labels,
             list_file_diff,
             run_all_patterns,
-            (run_all_exclude_patterns or [])
-            + (pipeline_config.get("cuda_only_run_all_patterns") or []),
+            (run_all_exclude_patterns or []) + (cuda_only_run_all_patterns or []),
         ),
         amd_run_all_patterns=pipeline_config.get("amd_run_all_patterns", None),
         amd_run_all_exclude_patterns=pipeline_config.get(
@@ -114,13 +145,12 @@ def init_global_config(pipeline_config_path: str):
         merge_base_commit=merge_base_commit,
         list_file_diff=list_file_diff,
         fail_fast=_should_fail_fast(pr_labels),
-        only_step_keys=_parse_only_step_keys(os.getenv(ONLY_STEP_KEYS_ENV_VAR)),
-        platform=_parse_platform(
-            os.getenv(PLATFORM_ENV_VAR), os.getenv("TORCH_NIGHTLY") == "1"
-        ),
+        only_step_keys=only_step_keys,
+        platform=_parse_platform(os.getenv(PLATFORM_ENV_VAR), torch_nightly == "1"),
         # In the checkout's config, not a default here: release branches run
         # this generator on their own older steps, which never opted in.
         automatic_shard_default=bool(pipeline_config.get("automatic_shard_default")),
+        main_batch=batch_info,
     )
     if "ready-run-all-tests" in pr_labels:
         config["run_all"] = True
