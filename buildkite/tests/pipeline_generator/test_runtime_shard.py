@@ -232,6 +232,42 @@ def test_plan_finds_main_timings_after_a_pr_edits_the_command():
     assert result["unknownFiles"] == [] and result["estimates"] == [1000, 1000]
 
 
+def test_plan_keeps_timings_when_a_pr_adds_a_file_to_a_command_with_two_labels():
+    """Main timed three files under two variants of the command. Without those
+    timings they count as the median of the rest, one fast file: one shard for
+    40 minutes of tests (#1008)."""
+    seconds = {"a.py": 800, "b.py": 800, "c.py": 800, "fast.py": 1}
+    command = "pytest a.py b.py c.py fast.py"
+    timings = _timings(command, seconds)
+    older = {"c.py": 800, "b.py": 800, "a.py": 800}
+    timings["files"] += _timings("pytest c.py b.py a.py", older)["files"]
+    assert rs.plan(_commands(command, seconds), timings)["shards"] == 3
+    commands = _commands(command + " new.py", [*seconds, "new.py"])
+    result = rs.plan(commands, timings)
+    assert result["unknownFiles"] == ["tests/new.py"]
+    assert result["shards"] == 4 and result["estimates"] == [801, 800, 800, 800]
+
+
+def test_plan_takes_the_slowest_label_main_timed_a_file_under():
+    one, two = "pytest -v a.py", "pytest -s a.py"
+    for first, second in ((600, 50), (50, 600)):
+        timings = _timings(one, {"a.py": first})
+        timings["files"] += _timings(two, {"a.py": second})["files"]
+        result = rs.plan(_commands("pytest -x a.py", ["a.py"]), timings)
+        assert result["unknownFiles"] == [] and result["estimates"] == [600]
+
+
+def test_plan_does_not_match_a_file_two_commands_run_by_file_alone():
+    """No telling which of main's times is which command's."""
+    timings = _timings("pytest -v a.py", {"a.py": 900, "b.py": 30})
+    timings["files"] += _timings("pytest -s a.py", {"a.py": 600})["files"]
+    commands = _commands("pytest -v -x a.py", ["a.py", "b.py"])
+    commands += _commands("pytest -s -x a.py", ["a.py"])
+    result = rs.plan(commands, timings)
+    assert result["unknownFiles"] == ["tests/a.py", "tests/a.py"]
+    assert result["estimates"] == [90]
+
+
 def test_plan_tells_apart_commands_that_run_the_same_file():
     one, two = TESTS[0], TESTS[0] + " -k fast"
     timings = _timings(one, {"a.py": 900})
