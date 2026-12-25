@@ -327,3 +327,28 @@ def test_cuda_only_run_all_is_set_only_by_cuda_only_files(
 ):
     config = _init_with(CUDA_ONLY_CONFIG + key, diff, labels)
     assert (config["run_all"], config["cuda_only_run_all"]) == (True, cuda_only_run_all)
+
+
+@pytest.mark.parametrize(
+    "paths,labels,eligible",
+    [
+        (["cmake/kernels/common.cmake"], [], True),
+        (["cmake/kernels/cuda/misc.cmake", "vllm/foo.py"], [], True),
+        (["cmake/kernels/rocm/misc.cmake"], [], False),
+        (["cmake/kernels/common.cmake", "cmake/utils.cmake"], [], False),
+        (["cmake/kernels/common.cmake"], ["ready-run-all-tests"], False),
+    ],
+)
+def test_kernel_module_selection_keeps_legacy_fallback(paths, labels, eligible):
+    config = _init_with(
+        """name: vllm_ci
+job_dirs: [/tmp]
+registries: reg
+repositories: {main: repo}
+run_all_patterns: ["cmake/"]
+""",
+        paths,
+        labels,
+    )
+    assert config["run_all"]
+    assert config["select_kernel_modules"] is eligible

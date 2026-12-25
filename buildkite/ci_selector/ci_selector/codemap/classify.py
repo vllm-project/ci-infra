@@ -1528,7 +1528,7 @@ def _classify_native_addition(
 def _classify_cmake_edit(
     state: RepoState, path: str, ctx: DiffContext | None
 ) -> Claim | None:
-    """An edit to CMakeLists.txt, routed as the csrc sources it reaches.
+    """A CMake edit, routed as the csrc sources it reaches.
 
     The file is copied into the image, so it otherwise runs everything. Its
     own dataflow names the sources an edit reaches (`cmake_sources.py`), and
@@ -1538,9 +1538,11 @@ def _classify_cmake_edit(
     arch filter) runs that family's steps. Anything the walk cannot follow
     declines, and the file fails open as before.
     """
-    if path != cmake_sources.CMAKELISTS or ctx is None or ctx.status.get(path) != "M":
+    if not cmake_sources.is_build_file(path):
         return None
-    reach = cmake_sources.reach(state.repo, ctx.base, ctx.head)
+    if ctx is None or ctx.status.get(path) != "M":
+        return None
+    reach = cmake_sources.reach(state.repo, ctx.base, ctx.head, path)
     if reach.inert:
         return Claim(
             "inert",
@@ -1549,6 +1551,15 @@ def _classify_cmake_edit(
         )
     if reach.why_not:
         return None
+    if path != cmake_sources.CMAKELISTS and all(
+        ctx.status.get(src) == "A" for src in reach.sources
+    ):
+        return Claim(
+            "added-native-source",
+            f"{path} only registers newly added kernel sources",
+            image_union_exempt=True,
+            evidence_paths=reach.sources,
+        )
     step_ids: set[str] = set()
     test_files: set[str] = set()
     droppable: set[str] = set()
@@ -1632,6 +1643,12 @@ def _classify_inner(state: RepoState, path: str, ctx: DiffContext | None) -> Cla
     cmake = _classify_cmake_edit(state, path, ctx)
     if cmake is not None:
         return cmake
+    if cmake_sources.is_build_file(path) and path != cmake_sources.CMAKELISTS:
+        return Claim(
+            "fail-open",
+            f"{path} changes more than literal source lines",
+            run_all={c.name for c in configs},
+        )
     if path.startswith(".buildkite/"):
         return _classify_buildkite(state, path, configs, ctx)
     # A file exclusive to a family with no live steps has nothing to run. The
