@@ -366,7 +366,7 @@ def _commit_metadata(shas: List[str]) -> Dict[str, Dict[str, Any]]:
 
 def _commit_changed_files(parent: str, sha: str) -> List[str]:
     result = _git(
-        ["diff", "--name-only", "--diff-filter=ACMDR", parent, sha],
+        ["diff", "--name-only", "--no-renames", "--diff-filter=AMD", parent, sha],
         check=True,
     )
     return sorted({line.strip() for line in result.stdout.splitlines() if line.strip()})
