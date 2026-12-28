@@ -10,6 +10,7 @@ and reads the result back with the real `read_process`.
 """
 
 import importlib.util
+import multiprocessing
 import subprocess
 import sys
 from pathlib import Path
@@ -378,3 +379,134 @@ def test_the_lines_a_process_ran_are_recorded(recorded):
     assert UNTAKEN_LINE not in ran
     assert "tests/helpers.py" in record.lines
     assert not any("flashlib" in path for path in record.lines)
+
+
+def test_fnrec_package_installers_and_tests_root_fallback(tmp_path):
+    """FNREC_PACKAGE selects another package; FNREC_TESTS_ROOT ignores site tests."""
+    root = tmp_path.resolve()
+    pkg = root / "mypkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("def entered():\n    return 1\n")
+    (root / "vllm").mkdir()
+    (root / "vllm" / "__init__.py").write_text("def ignored():\n    return 2\n")
+    tests_dir = root / "mytests"
+    tests_dir.mkdir()
+    (tests_dir / "helper_mod.py").write_text("def helper_fn():\n    return 3\n")
+    site = root / "env" / "site-packages"
+    (site / "tests").mkdir(parents=True)
+    (site / "tests" / "__init__.py").write_text("")
+
+    lib, out = root / "lib", root / "rec"
+    out.mkdir()
+    host = subprocess.run(
+        [sys.executable, str(FNREC / "host_install.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "FNREC_PACKAGE": "mypkg",
+            "FNREC_LIB": str(lib),
+            "PYTHONPATH": str(root),
+        },
+    )
+    assert Path(host.stdout.strip()) == pkg
+
+    venv = root / "venv"
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True
+    )
+    container = subprocess.run(
+        [str(venv / "bin" / "python"), str(FNREC / "install.py")],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "FNREC_PACKAGE": "mypkg",
+            "PYTHONPATH": str(root),
+        },
+    )
+    assert Path(container.stdout.strip()) == pkg
+
+    program = (
+        "import tests, vllm, mypkg, helper_mod; "
+        "vllm.ignored(); mypkg.entered(); helper_mod.helper_fn()"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        cwd=root,
+        check=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": f"{lib}:{site}:{root}:{tests_dir}",
+            "FNREC_PACKAGE": "mypkg",
+            "FNREC_OUT": str(out),
+            "FNREC_ROOT": str(pkg),
+            "FNREC_TESTS_ROOT": str(tests_dir),
+        },
+    )
+    assert not run.stderr
+    files = list(out.glob("fn.*.txt"))
+    assert len(files) == 1
+    body = files[0].read_text().split("\n", 1)[1]
+    assert f"#root\t{pkg}/\t" in body
+    assert f"{pkg / '__init__.py'}\tentered\t1" in body
+    assert f"#tests\t{tests_dir}/\n" in body
+    assert f"{tests_dir / 'helper_mod.py'}\thelper_fn\t1" in body
+    assert "\n#end\t" in body
+    assert "ignored" not in body
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="needs the fork start method",
+)
+@pytest.mark.parametrize("layout", ["checkout", "site-packages"])
+@pytest.mark.parametrize("target", ["vllm.top_level", "None"])
+def test_forked_multiprocessing_child_writes_end_marker(tmp_path, layout, target):
+    """A forked multiprocessing child writes #end even if it never writes again."""
+    (tmp_path / "vllm").mkdir()
+    (tmp_path / "vllm" / "__init__.py").write_text(VLLM_STUB)
+    if layout == "site-packages":
+        mod_dir = tmp_path / "venv" / "lib" / "site-packages"
+        mod_dir.mkdir(parents=True)
+        (mod_dir / "fnrec.py").write_bytes((FNREC / "fnrec.py").read_bytes())
+        (mod_dir / "latehook.py").write_text(
+            "import os\ndef _in_child():\n    return None\n"
+            "os.register_at_fork(after_in_child=_in_child)\n"
+        )
+    else:
+        mod_dir = FNREC
+    out = tmp_path / "rec"
+    out.mkdir()
+    program = (
+        "import fnrec, multiprocessing, vllm\n"
+        + ("import latehook\n" if layout == "site-packages" else "")
+        + "vllm.top_level()\n"
+        "child = multiprocessing.get_context('fork').Process("
+        f"target={target})\n"
+        "child.start()\nchild.join()\nassert child.exitcode == 0\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": f"{mod_dir}:{tmp_path}",
+            "FNREC_OUT": str(out),
+            "FNREC_ROOT": str(tmp_path / "vllm"),
+        },
+    )
+    files = sorted(out.glob("fn.*.txt"))
+    assert len(files) == 2
+    for path in files:
+        record = read_process(path)
+        assert record is not None and record.clean_exit
+        assert record.errors == record.malformed == 0
+        if target == "vllm.top_level":
+            assert "top_level" in record.functions["vllm/__init__.py"]

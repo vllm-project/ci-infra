@@ -133,10 +133,12 @@ Unlike the kernel recorder this also covers AMD and plugin-less steps.
 | `collect.sh` | the build's last step: folds every job and publishes the table |
 | `test_collect.sh` | `collect.sh` against stubbed `buildkite-agent` and `aws` |
 
-Two overrides, for rerunning a fold by hand and for the tests:
+Optional overrides, for recording other packages, rerunning a fold by hand, and tests:
 
 | | |
 | --- | --- |
+| `FNREC_PACKAGE` | top-level package to record and print as `FNREC_ROOT` (default `vllm`) |
+| `FNREC_TESTS_ROOT` | fallback `tests/` directory when `tests/` is not an importable package or `sys.modules["tests"]` points into site-packages |
 | `FNREC_CI_INFRA` | a ci-infra checkout to take the builder from, instead of cloning one |
 | `FNREC_VLLM_REPO` | the vLLM repo to resolve the recorded commit in, instead of the build's checkout |
 

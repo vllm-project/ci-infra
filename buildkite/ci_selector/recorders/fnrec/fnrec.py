@@ -36,6 +36,8 @@ import sys
 
 _OUT = os.environ.get("FNREC_OUT")
 _ROOT_ENV = os.environ.get("FNREC_ROOT")
+_PACKAGE = os.environ.get("FNREC_PACKAGE") or "vllm"
+_TESTS_ROOT_ENV = os.environ.get("FNREC_TESTS_ROOT")
 
 # Named one by one, never a prefix: this file is uploaded, and BUILDKITE_*
 # or HF_* would sweep up access tokens.
@@ -78,6 +80,7 @@ _nonce = os.urandom(4).hex()
 _host = ""
 _tool_id = None
 _hooks_pid = None
+_finalizer = None
 _origin = "import"
 _root_logged = False
 _tests_root = None
@@ -118,7 +121,7 @@ def _resolve_root():
     A FNREC_ROOT that does not exist is rejected rather than used. It would
     match nothing while looking healthy.
     """
-    mod = sys.modules.get("vllm")
+    mod = sys.modules.get(_PACKAGE)
     path = getattr(mod, "__path__", None)
     if path:
         try:
@@ -139,16 +142,17 @@ def _resolve_tests_root():
     """
     mod = sys.modules.get("tests")
     path = getattr(mod, "__path__", None)
-    if not path:
-        return None
-    try:
-        # A namespace package can span several directories.
-        for entry in list(path):
-            root = os.path.join(entry, "")
-            if not any(d in root for d in _SITE_DIRS):
-                return root
-    except Exception:
-        pass
+    if path:
+        try:
+            # A namespace package can span several directories.
+            for entry in list(path):
+                root = os.path.join(entry, "")
+                if not any(d in root for d in _SITE_DIRS):
+                    return root
+        except Exception:
+            pass
+    if _TESTS_ROOT_ENV and os.path.isdir(_TESTS_ROOT_ENV):
+        return os.path.join(_TESTS_ROOT_ENV, "")
     return None
 
 
@@ -238,23 +242,34 @@ def _emit(text):
 def _arm_exit_hooks(pid):
     """Register the clean-exit marker in whichever process we are now in.
 
-    Not at startup or in the fork hook: multiprocessing clears the inherited
-    finalizer registry in the child after fork hooks run, so anything earlier
-    is dropped. Doing it on first write lands after that in every process.
+    multiprocessing clears the inherited finalizer registry in a forked child
+    after os.register_at_fork hooks run, so a Finalize registered there is
+    dropped and re-registered on the next write and by `_after_mp_fork`.
     """
-    global _hooks_pid
-    if _hooks_pid == pid:
-        return
-    _hooks_pid = pid
-    import atexit
+    global _hooks_pid, _finalizer
+    if _hooks_pid != pid:
+        _hooks_pid = pid
+        import atexit
 
-    atexit.register(_end)
+        atexit.register(_end)
+    elif _finalizer is None or _finalizer.still_active():
+        return
     try:
         # A fork child exits through os._exit() and never runs atexit, but
         # does run multiprocessing's exit function, which Finalize hangs on.
         from multiprocessing.util import Finalize
 
-        Finalize(None, _end, exitpriority=5)
+        _finalizer = Finalize(None, _end, exitpriority=5)
+    except Exception:
+        pass
+
+
+def _after_mp_fork(_obj=None):
+    """Runs in a multiprocessing child after it clears inherited finalizers,
+    so the exit hooks hold even if the child never writes again."""
+    try:
+        if _fd >= 0:
+            _arm_exit_hooks(os.getpid())
     except Exception:
         pass
 
@@ -564,6 +579,12 @@ def _begin():
 
     _out()  # Announce this process even if it goes on to record nothing.
     os.register_at_fork(after_in_child=_after_in_child)
+    try:
+        from multiprocessing import util
+
+        util.register_after_fork(_after_mp_fork, _after_mp_fork)
+    except Exception:
+        pass
 
 
 def _arm_pytest_plugin():
@@ -588,7 +609,7 @@ class _VllmImportTrigger:
     def find_spec(self, fullname, path=None, target=None):
         if _VllmImportTrigger.fired:
             return None
-        if fullname.partition(".")[0] not in ("vllm", "aiter"):
+        if fullname.partition(".")[0] not in (_PACKAGE, "aiter"):
             return None
         _VllmImportTrigger.fired = True
         try:
