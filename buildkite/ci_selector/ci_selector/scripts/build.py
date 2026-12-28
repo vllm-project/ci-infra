@@ -57,6 +57,7 @@ from ..coverage.model import (
 WORLD_ENV = (
     "NIGHTLY",
     "TORCH_NIGHTLY",
+    "TORCH_CHANNEL",
     "RUN_ALL",
     "CONTINUE_ON_FAILURE",
     "VLLM_CI_FNREC",

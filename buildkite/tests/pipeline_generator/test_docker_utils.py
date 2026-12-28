@@ -40,6 +40,29 @@ def test_get_image_uses_torch_nightly_tag(monkeypatch):
     )
 
 
+def test_get_image_uses_torch_test_tag_for_the_test_channel(monkeypatch):
+    monkeypatch.setattr(
+        docker_utils,
+        "get_global_config",
+        lambda: _cfg(torch_nightly="1", torch_channel="test"),
+    )
+    base = "example.com/vllm/vllm-ci-postmerge-repo:$BUILDKITE_COMMIT"
+    assert docker_utils.get_image() == f"{base}-torch-test"
+    assert docker_utils.get_image(cpu=True) == f"{base}-torch-test-cpu"
+    assert docker_utils.get_image(arm64=True) == f"{base}-torch-test-arm64"
+    assert docker_utils.get_torch_nightly_image() == f"{base}-torch-test"
+
+
+def test_torch_nightly_image_keeps_nightly_tag_by_default(monkeypatch):
+    monkeypatch.setattr(
+        docker_utils, "get_global_config", lambda: _cfg(torch_nightly="1")
+    )
+    assert (
+        docker_utils.get_torch_nightly_image()
+        == "example.com/vllm/vllm-ci-postmerge-repo:$BUILDKITE_COMMIT-torch-nightly"
+    )
+
+
 def test_get_image_arm64_cpu_matches_the_arm64_cpu_build(monkeypatch):
     # image_build_cpu_arm64.sh pushes $REPO:<commit>-arm64-cpu, nightly or not.
     monkeypatch.setattr(

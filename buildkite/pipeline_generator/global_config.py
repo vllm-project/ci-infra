@@ -29,6 +29,9 @@ class GlobalConfig(TypedDict):
     cuda_only_run_all_patterns: Optional[List[str]] = None
     nightly: Optional[str] = "0"
     torch_nightly: Optional[str] = "0"
+    # The PyTorch index the torch_nightly lane installs from: "nightly", or "test"
+    # for the release candidates.
+    torch_channel: Optional[str] = "nightly"
     aiter_nightly: Optional[str] = "0"
     rocm_tot: Optional[str] = "0"
     run_all: bool = False
@@ -75,6 +78,7 @@ def init_global_config(pipeline_config_path: str):
     commit = os.getenv("BUILDKITE_COMMIT")
     nightly = os.getenv("NIGHTLY", "0")
     torch_nightly = os.getenv("TORCH_NIGHTLY", "0")
+    torch_channel = _parse_torch_channel(os.getenv("TORCH_CHANNEL"))
     aiter_nightly = os.getenv("AITER_NIGHTLY", "0")
     rocm_tot = os.getenv("ROCM_TOT", "0")
     only_step_keys = _parse_only_step_keys(os.getenv(ONLY_STEP_KEYS_ENV_VAR))
@@ -122,6 +126,7 @@ def init_global_config(pipeline_config_path: str):
         cuda_only_run_all_patterns=cuda_only_run_all_patterns,
         nightly=nightly,
         torch_nightly=torch_nightly,
+        torch_channel=torch_channel,
         aiter_nightly=aiter_nightly,
         rocm_tot=rocm_tot,
         run_all=run_all,
@@ -186,6 +191,18 @@ def _parse_only_step_keys(value: Optional[str]) -> Optional[FrozenSet[str]]:
     if len(set(parsed)) != len(parsed):
         raise ValueError(f"{ONLY_STEP_KEYS_ENV_VAR} contains duplicate step keys.")
     return frozenset(parsed)
+
+
+TORCH_CHANNELS = ("nightly", "test")
+
+
+def _parse_torch_channel(value: Optional[str]) -> str:
+    channel = (value or "nightly").strip().lower()
+    if channel not in TORCH_CHANNELS:
+        raise ValueError(
+            f"Invalid TORCH_CHANNEL: {value!r}. Expected one of {', '.join(TORCH_CHANNELS)}."
+        )
+    return channel
 
 
 def _parse_platform(value: Optional[str], torch_nightly: bool) -> Optional[Platform]:
