@@ -9,6 +9,7 @@ from buildkite.pipeline_generator.global_config import (
     _matches_run_all_patterns,
     _parse_only_step_keys,
     _parse_platform,
+    _parse_torch_channel,
     _validate_pipeline_config,
     init_global_config,
 )
@@ -193,6 +194,19 @@ def test_parse_platform_rejects_unknown_platform():
 def test_parse_platform_rejects_amd_under_torch_nightly():
     with pytest.raises(ValueError, match="TORCH_NIGHTLY runs only CUDA jobs"):
         _parse_platform("amd", True)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(None, "nightly"), ("", "nightly"), ("nightly", "nightly"), (" Test ", "test")],
+)
+def test_parse_torch_channel(value, expected):
+    assert _parse_torch_channel(value) == expected
+
+
+def test_parse_torch_channel_rejects_unknown_channel():
+    with pytest.raises(ValueError, match="Invalid TORCH_CHANNEL"):
+        _parse_torch_channel("release")
 
 
 def test_validate_pipeline_config_valid_repo():

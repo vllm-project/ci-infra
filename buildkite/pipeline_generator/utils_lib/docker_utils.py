@@ -5,6 +5,14 @@ from typing import Tuple
 from global_config import get_global_config
 
 
+def _torch_lane_suffix(global_config) -> str:
+    # The test channel (release candidates) gets its own tag so it never reuses a
+    # nightly image of the same commit: the image builds skip when the tag exists.
+    if global_config.get("torch_channel") == "test":
+        return "-torch-test"
+    return "-torch-nightly"
+
+
 def get_image(cpu: bool = False, arm64: bool = False, xpu: bool = False) -> str:
     global_config = get_global_config()
     commit = "$BUILDKITE_COMMIT"
@@ -23,7 +31,7 @@ def get_image(cpu: bool = False, arm64: bool = False, xpu: bool = False) -> str:
     # the dedicated -torch-nightly tag so it never collides with the shared
     # postmerge tag (no overwrite / race with the regular postmerge image).
     if global_config.get("torch_nightly") == "1" and not xpu:
-        image = f"{image}-torch-nightly"
+        image = f"{image}{_torch_lane_suffix(global_config)}"
     if cpu:
         image = f"{image}-cpu"
     if arm64:
@@ -38,10 +46,11 @@ def get_torch_nightly_image() -> str:
     commit = "$BUILDKITE_COMMIT"
     registries = global_config["registries"]
     repositories = global_config["repositories"]
+    suffix = _torch_lane_suffix(global_config)
     if global_config["branch"] == "main":
-        return f"{registries}/{repositories['main']}:{commit}-torch-nightly"
+        return f"{registries}/{repositories['main']}:{commit}{suffix}"
     else:
-        return f"{registries}/{repositories['premerge']}:{commit}-torch-nightly"
+        return f"{registries}/{repositories['premerge']}:{commit}{suffix}"
 
 
 def _clean_docker_tag(tag: str) -> str:
