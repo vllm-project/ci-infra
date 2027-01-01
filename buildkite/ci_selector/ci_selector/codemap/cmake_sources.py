@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which csrc sources an edit to CMakeLists.txt reaches.
+"""Which csrc sources a CMake build edit reaches.
 
 CMakeLists.txt is copied into the image, so any edit to it runs everything.
 Most edits touch one kernel's corner of the file: its arch list, its source
@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import regex as re
+
+from global_config import KERNEL_MODULE
 
 from .build_map import ALL_FAMILIES, CUDA, _classify_cond
 
@@ -408,8 +410,10 @@ class Side:
         return sources
 
 
-def _changed_lines(repo: Path, base: str, head: str) -> tuple[set[int], set[int]]:
-    out = _git(repo, "diff", "-U0", base, head, "--", CMAKELISTS)
+def _changed_lines(
+    repo: Path, base: str, head: str, path: str
+) -> tuple[set[int], set[int]]:
+    out = _git(repo, "diff", "-U0", base, head, "--", path)
     old: set[int] = set()
     new: set[int] = set()
     for line in out.splitlines():
@@ -518,10 +522,42 @@ def only_removes_arches(
     return True
 
 
-def reach(repo: Path, base: str, head: str) -> Reach:
-    """The csrc sources a CMakeLists.txt edit between base and head reaches."""
+def is_build_file(path: str) -> bool:
+    return path == CMAKELISTS or bool(KERNEL_MODULE.fullmatch(path))
+
+
+def _module_sources(side: Side, lines: set[int]) -> set[str]:
+    """Follow only literal source lines in included kernel registrations.
+
+    An include shares variables with its caller. Changes to those variables,
+    guards, generator calls or compile flags need the broad fallback.
+    """
+    sources: set[str] = set()
+    for n in lines:
+        line = _strip_comment(side.lines[n - 1]).strip()
+        if not line:
+            continue
+        st = next((s for s in side.statements if s.first <= n <= s.last), None)
+        if not st or n == st.first:
+            raise Declined("not a source-list item")
+        if st.name == "optional_cuda_sources":
+            prefix = side._lines_text(st, range(st.first, n + 1))
+            keys = [word for word in prefix.split() if _KEYWORD.fullmatch(word)]
+            if not keys or keys[-1] != "SRCS":
+                raise Declined("outside SRCS")
+        elif st.name not in ("set", "list") or _target(st) != "VLLM_STABLE_EXT_SRC":
+            raise Declined("not an extension source list")
+        match = re.fullmatch(r'"(csrc/[\w./+-]+\.(?:cu|cpp|cc|hip))"', line)
+        if not match or ".." in match[1].split("/") or match[1] not in side.files:
+            raise Declined("not a literal kernel source")
+        sources.add(match[1])
+    return sources
+
+
+def reach(repo: Path, base: str, head: str, path: str = CMAKELISTS) -> Reach:
+    """The csrc sources a CMake edit between base and head reaches."""
     try:
-        old, new = _changed_lines(repo, base, head)
+        old, new = _changed_lines(repo, base, head, path)
         sources: set[str] = set()
         others: set[str] = set()
         touched = False
@@ -530,13 +566,16 @@ def reach(repo: Path, base: str, head: str) -> Reach:
             if not lines:
                 continue
             side = Side(
-                _git(repo, "show", f"{ref}:{CMAKELISTS}"),
+                _git(repo, "show", f"{ref}:{path}"),
                 _git(repo, "ls-tree", "-r", "--name-only", ref, "--", "csrc/").split(),
                 grep=lambda word, ref=ref: _grep(repo, ref, word),
             )
             touched |= bool(side.changed_statements(lines))
             sides[ref] = side
-            sources |= side.walk(lines)
+            if path == CMAKELISTS:
+                sources |= side.walk(lines)
+            else:
+                sources |= _module_sources(side, lines)
             others |= side.other_families
     except Declined as why:
         return Reach(why_not=str(why))

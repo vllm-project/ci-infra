@@ -394,3 +394,78 @@ def test_a_variable_a_guard_reads_reaches_every_arm(repo: Path):
     # Commit that structure as the base, then edit only the arch list.
     base, head = _edit(repo, '"8.0;12.0f"', '"8.0"')
     assert "csrc/other.cu" in reach(repo, base, head).sources
+
+
+@pytest.mark.parametrize(
+    "path,statement",
+    [
+        ("cmake/kernels/common.cmake", "set(VLLM_STABLE_EXT_SRC"),
+        ("cmake/kernels/common.cmake", "list(APPEND VLLM_STABLE_EXT_SRC"),
+        ("cmake/kernels/cuda/misc.cmake", "optional_cuda_sources(foo ARCHS ALL SRCS"),
+    ],
+)
+def test_kernel_module_routes_both_sides_and_holds_steps(
+    repo, monkeypatch, path, statement
+):
+    module = repo / path
+    module.parent.mkdir(parents=True)
+    module.write_text(f'{statement}\n  "csrc/ops.cu"\n)\n')
+    _git(repo, "add", path)
+    _git(repo, "commit", "-qm", "register")
+    module.write_text(module.read_text().replace("ops.cu", "other.cu"))
+    _git(repo, "commit", "-qam", "change")
+    ctx = DiffContext("HEAD^", "HEAD", {path: "M"})
+    monkeypatch.setattr(
+        classify, "_classify", lambda _, p, ctx: Claim("graph", p, step_ids={p})
+    )
+    monkeypatch.setattr(classify, "_build_map_allowed", lambda *_: set())
+    claim = classify._classify_cmake_edit(_state(repo), path, ctx)
+    assert claim.step_ids == {"csrc/ops.cu", "csrc/other.cu"}
+    selection = Selection(claims=[claim])
+    assert _held_by_cmake(selection) == claim.step_ids
+    assert _as_cmake_sources(selection)[1] == claim.step_ids
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "set(FLAGS -O3)",
+        '  "${GENERATED}"',
+        '  "csrc/missing.cu"',
+        '  SRCS "csrc/ops.cu"',
+        '  "csrc/ops.cu")',
+        '  COMPILE_OPTIONS "-O3"',
+        "  ARCHS 10.0f",
+    ],
+)
+def test_module_unknown_edit_declines_even_alongside_a_source(repo, line):
+    path = "cmake/kernels/cuda/misc.cmake"
+    module = repo / path
+    module.parent.mkdir(parents=True)
+    module.write_text(
+        'optional_cuda_sources(foo\n  ARCHS ALL\n  SRCS\n  "csrc/ops.cu"\n)\n'
+    )
+    _git(repo, "add", path)
+    _git(repo, "commit", "-qm", "register")
+    module.write_text(
+        module.read_text().replace("ops.cu", "other.cu").replace("\n)", f"\n{line}\n)")
+    )
+    _git(repo, "commit", "-qam", "edit")
+    assert reach(repo, "HEAD^", "HEAD", path).why_not
+
+
+def test_new_source_in_shared_module_uses_native_addition_rule(repo):
+    path = "cmake/kernels/common.cmake"
+    module = repo / path
+    module.parent.mkdir(parents=True)
+    module.write_text('set(VLLM_STABLE_EXT_SRC\n  "csrc/ops.cu"\n)\n')
+    _git(repo, "add", path)
+    _git(repo, "commit", "-qm", "register")
+    module.write_text(module.read_text().replace("\n)", '\n  "csrc/new.cu"\n)'))
+    (repo / "csrc/new.cu").write_text("void new_op() {}\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "add source")
+    ctx = DiffContext("HEAD^", "HEAD", {path: "M", "csrc/new.cu": "A"})
+    claim = classify._classify_cmake_edit(_state(repo), path, ctx)
+    assert claim.rule == "added-native-source"
+    assert claim.evidence_paths == {"csrc/new.cu"}

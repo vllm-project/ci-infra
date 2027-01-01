@@ -250,7 +250,9 @@ class PipelineGenerator:
                 # Every step stays in the pipeline; the rest are deferred
                 # (_step_should_run), so "Run more jobs" still offers them.
                 _, scheduled = select_steps_and_dependencies(
-                    steps, global_config["selector_step_keys"], include_hami_mirrors=True
+                    steps,
+                    global_config["selector_step_keys"],
+                    include_hami_mirrors=True,
                 )
                 global_config["selector_step_keys"] = scheduled
             steps, selected_step_keys = select_steps_and_dependencies(
@@ -771,6 +773,10 @@ def _amd_fail_open_reason(global_config: dict) -> Optional[str]:
         for path in diff
     ):
         return "AMD native runtime script changed (runs every native AMD GPU step)"
+    if global_config.get("select_kernel_modules") and not global_config.get(
+        "cuda_only_run_all"
+    ):
+        return "shared kernel module (keep full AMD coverage)"
     if global_config.get("amd_run_all"):
         return "amd_run_all_patterns matched (runs every non-optional AMD step)"
     return None
@@ -813,6 +819,9 @@ def _selector_decision(steps: List[Step]) -> Optional[dict]:
         if amd_fail_open is not None:
             record["amd_fallback"] = amd_fail_open
         if not keys and declined.startswith(RUN_ALL_DECLINE) and gate == "on":
+            if global_config.get("select_kernel_modules"):
+                # The existing run_all already respects CUDA-only module paths.
+                return record
             # The selector's own fail-open: it cannot narrow this diff, so
             # every step runs, as a run_all_patterns match would. Falling back
             # to today's rules instead ran only what the hand-written lists
@@ -966,7 +975,8 @@ def select_steps_and_dependencies(
         selected_step_keys.update(
             step.key
             for step in steps
-            if isinstance(step, HamiMirrorStep) and step.source_key in selected_step_keys
+            if isinstance(step, HamiMirrorStep)
+            and step.source_key in selected_step_keys
         )
 
     selected = [

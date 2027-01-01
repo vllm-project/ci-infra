@@ -698,25 +698,25 @@ def _apply_kernel_record(
 
 
 def _held_by_cmake(selection) -> frozenset[str]:
-    """Steps a CMakeLists.txt edit selected that no kernel silence may clear.
+    """Steps a CMake edit selected that no kernel silence may clear.
 
     `classify._classify_cmake_edit` keeps the file among the evidence when the
     edit can make a source compile where it did not (anything but dropping
     arches), or reaches another family's build. A step that launched none of
     the sources' kernels says nothing then: it may be the one that starts to.
     """
-    from .codemap.cmake_sources import CMAKELISTS
+    from .codemap.cmake_sources import is_build_file
 
     return frozenset(
         step
         for c in getattr(selection, "claims", ())
-        if c.rule == "cmake-sources" and CMAKELISTS in c.evidence_paths
+        if c.rule == "cmake-sources" and any(is_build_file(p) for p in c.evidence_paths)
         for step in c.step_ids
     )
 
 
 def _as_cmake_sources(selection) -> tuple[object, set[str]]:
-    """The selection with a CMakeLists.txt edit standing for its sources.
+    """The selection with a CMake edit standing for its sources.
 
     `classify._classify_cmake_edit` routes such an edit as the csrc sources it
     reaches. Here those sources vote as changed files, whole, since the edit
@@ -727,13 +727,13 @@ def _as_cmake_sources(selection) -> tuple[object, set[str]]:
     """
     import dataclasses
 
-    from .codemap.cmake_sources import CMAKELISTS
+    from .codemap.cmake_sources import CMAKELISTS, is_build_file
 
     claims = [c for c in getattr(selection, "claims", ()) if c.rule == "cmake-sources"]
     if not claims:
         return selection, set()
     sources = {p for c in claims for p in c.evidence_paths if p.startswith("csrc/")}
-    if any(CMAKELISTS in c.evidence_paths for c in claims):
+    if any(is_build_file(p) for c in claims for p in c.evidence_paths):
         return selection, sources
     by_file = {p: list(steps) for p, steps in selection.selected_by_file.items()}
     steps = by_file.pop(CMAKELISTS, [])
