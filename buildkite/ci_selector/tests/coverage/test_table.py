@@ -10,6 +10,7 @@ not just the absence of a crash.
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import json
 from pathlib import Path
@@ -69,6 +70,53 @@ def table_path(tmp_path: Path, tmp_repo: Repo) -> Path:
     out = tmp_path / "table.json"
     write_table(merge_build(build.finish(), tmp_repo.root), out)
     return out
+
+
+class TestLineRuns:
+    """Each file's lines are one signed run text."""
+
+    def test_an_edited_run_is_rejected(self, tmp_path: Path, tmp_repo: Repo):
+        # Dropping a line is the dangerous direction: it reads as a step that
+        # never reached the change.
+        build = Build(tmp_path / "sweep" / "b1", "1", tmp_repo.head())
+        process_file(
+            build.job("j0", step_key="runs-it") / "fn.a.txt",
+            [("mod.py", "plain")],
+            ran_lines=[("mod.py", n) for n in (0, 1, 2, 3, 7)],
+        )
+        path = tmp_path / "table.json"
+        write_table(merge_build(build.finish(), tmp_repo.root), path)
+        text = path.read_text()
+        assert load(path).row("runs-it").ran_any_line("vllm/mod.py", frozenset({7}))
+        assert '"0-3,7"' in text
+        path.write_text(text.replace('"0-3,7"', '"0-3"'))
+        assert load(path).rejected == {"runs-it": "digest mismatch"}
+
+    def test_a_v8_table_still_loads_and_answers(self, tmp_path: Path):
+        """The digest was written by ci-infra 6798f40a; recomputing it here
+        would only test this code against itself."""
+        stamp = Stamp(
+            jobs=["j"],
+            interpreters=["3.14.0"],
+            processes=1,
+            clean_exits=1,
+            n_files=1,
+            n_functions=2,
+            n_import_time=1,
+            lines_recorded=True,
+            n_lines=5,
+            digest="876e0b225f7ff691aec63e9a6fa24737c60c38a7d72555eb9d5e60f7df9e593c",
+        )
+        blob = {
+            "stamp": dataclasses.asdict(stamp),
+            "functions": {"vllm/a.py": ["<module>", "f"]},
+            "import_time": {"vllm/a.py": ["<module>"]},
+            "lines": {"vllm/a.py": [[0, 3], [7, 7]]},
+        }
+        path = tmp_path / "t.json"
+        path.write_text(json.dumps({"version": 8, "rows": {"s": blob}}))
+        row = load(path).row("s")
+        assert [row.ran_any_line("vllm/a.py", {n}) for n in (3, 5, 7)] == [1, 0, 1]
 
 
 class TestReading:
