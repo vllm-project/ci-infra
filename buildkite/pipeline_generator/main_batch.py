@@ -320,8 +320,9 @@ def _find_window_base(
     return parent, "parent_fallback"
 
 
-def _trusted_main_for_cursor() -> bool:
-    """Whether this build is allowed to advance the shared S3 main-batch cursor.
+def trusted_main() -> bool:
+    """Whether this build may write shared state: the S3 main-batch cursor,
+    the compile cache seeds.
 
     Mirrors amd.rocm_ci_repo's trust rule: only non-PR builds of
     vllm-project/vllm `main`, not builds triggered from another build.
@@ -482,7 +483,7 @@ def resolve_batch(
         not explicit_base
         and not already_covered
         and len(commits) > 0
-        and _trusted_main_for_cursor()
+        and trusted_main()
     )
 
     return {

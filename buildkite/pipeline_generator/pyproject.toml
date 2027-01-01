@@ -26,6 +26,8 @@ py-modules = [
     "constants",
     "recorder_switches",
     "amd",
+    "jit_cache",
+    "jit_cache_job",
     "runtime_shard",
     "runtime_shard_plugin",
     "runtime_shard_coverage",

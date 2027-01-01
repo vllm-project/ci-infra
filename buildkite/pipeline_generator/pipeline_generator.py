@@ -43,6 +43,7 @@ from buildkite_step import (
 )
 from constants import AgentQueue, Platform
 from recorder_switches import fnrec_enabled
+import jit_cache
 import runtime_shard
 import selector_gate
 from global_config import (
@@ -347,6 +348,11 @@ class PipelineGenerator:
         if collect:
             buildkite_group_steps.append(
                 BuildkiteGroupStep(group=COLLECT_GROUP, steps=collect)
+            )
+        jit_cache_upload = jit_cache.upload_step(buildkite_group_steps)
+        if jit_cache_upload:
+            buildkite_group_steps.append(
+                BuildkiteGroupStep(group="Compile cache", steps=[jit_cache_upload])
             )
 
         # Run pre-commit as a dedicated step in parallel with the image build.
