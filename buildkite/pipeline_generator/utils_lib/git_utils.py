@@ -29,31 +29,24 @@ def get_list_file_diff(branch: str, merge_base_commit: Optional[str]) -> List[st
     """Get list of file paths that get changed between current branch and origin/main."""
     try:
         subprocess.run(["git", "add", "."], check=True)
-        if branch == "main":
-            output = subprocess.check_output(
-                ["git", "diff", "--name-only", "--diff-filter=ACMDR", "HEAD~1"],
-                universal_newlines=True,
-            )
-        else:
-            merge_base = merge_base_commit
-            if not merge_base:
-                pass
-            output = subprocess.check_output(
-                [
-                    "git",
-                    "diff",
-                    "--name-only",
-                    "--diff-filter=ACMDR",
-                    merge_base.strip(),
-                ],
-                universal_newlines=True,
-            )
+        base = "HEAD~1" if branch == "main" else merge_base_commit
+        if base is None:
+            raise RuntimeError("Failed to determine merge base commit for git diff.")
+        # A move must also select steps that depend on the old path.
+        output = subprocess.check_output(
+            [
+                "git",
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=AMD",
+                base.strip(),
+            ],
+            universal_newlines=True,
+        )
         return [line for line in output.split("\n") if line.strip()]
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"Failed to get git diff: {e}")
-    except AttributeError:
-        # Case where merge_base_commit is None
-        raise RuntimeError("Failed to determine merge base commit for git diff.")
 
 
 def _record_infra_retry(attempts: int, outcome: str) -> None:

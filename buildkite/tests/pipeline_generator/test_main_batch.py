@@ -16,6 +16,7 @@ import main_batch
 import pipeline_generator as pg_mod
 import selector_gate
 from constants import AgentQueue
+from utils_lib import git_utils
 
 
 def _git(cwd: Path, *args: str, env: Optional[dict] = None) -> str:
@@ -195,6 +196,22 @@ def test_is_active_gates_on_main_non_pr_non_full(monkeypatch):
         pull_request="false",
         only_step_keys=frozenset({"attention-tests"}),
     )
+
+
+def test_changed_files_include_both_sides_of_rename(tmp_path, monkeypatch):
+    _init_repo(tmp_path)
+    _git(tmp_path, "config", "diff.renames", "true")
+    base = _commit_file(tmp_path, "vllm/attention/old.py", "x = 1\n", "init")
+    _git(tmp_path, "mv", "vllm/attention/old.py", "vllm/shared.py")
+    _git(tmp_path, "commit", "-m", "Move helper out of attention")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(main_batch.MAIN_BATCH_BASE_ENV_VAR, base)
+
+    expected = ["vllm/attention/old.py", "vllm/shared.py"]
+    batch = main_batch.resolve_batch()
+    assert batch["changed_files"] == expected
+    for branch in ("main", "feature"):
+        assert git_utils.get_list_file_diff(branch, base) == expected
 
 
 def test_resolve_batch_explicit_base_and_empty(tmp_path, monkeypatch):
