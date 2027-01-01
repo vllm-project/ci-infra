@@ -132,6 +132,14 @@ def test_rocm_basename_is_amd_exclusive():
     assert hardware.exclusive_family_of_path("vllm/attention/ops/aiter_mla.py") is None
 
 
+def test_zen_dockerfile_is_cpu_family():
+    """Regression (#1006): Dockerfile.zen must belong to the cpu family so
+    ADD ./docker/ in Dockerfile.cpu + Dockerfile.zen is not misread as a
+    cross-family shared input and broadcast to blanket CUDA images."""
+    assert hardware.family_of_path("docker/Dockerfile.zen") == "cpu"
+    assert hardware.family_of_path("vllm/platforms/zen_cpu.py") == "cpu"
+
+
 def test_family_of_device_spot_checks():
     assert hardware.family_of_device("h200_35gb") == "cuda"
     assert hardware.family_of_device("b200-k8s") == "cuda"

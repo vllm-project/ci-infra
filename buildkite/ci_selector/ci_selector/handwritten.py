@@ -106,7 +106,7 @@ PATH_TOKEN_FAMILIES: tuple[tuple[frozenset[str], str], ...] = (
     (frozenset({"hpu"}), "hpu"),
     (frozenset({"npu", "ascend"}), "npu"),
     (frozenset({"tpu", "pallas"}), "tpu"),
-    (frozenset({"cpu"}), "cpu"),
+    (frozenset({"cpu", "zen"}), "cpu"),
 )
 
 # Paths whose family token names a feature, not the platform. They keep data in
