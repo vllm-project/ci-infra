@@ -44,7 +44,7 @@ def test_non_utf8_script_lands_in_dangling(tmp_path):
         label="s",
         key="s",
         group=None,
-        commands=["bash bad.sh"],
+        commands=["bash tests/bad.sh"],
         source_file_dependencies=None,
     )
     st = map_step(tmp_path, step, script_scanner=scan_script)

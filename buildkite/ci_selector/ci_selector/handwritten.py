@@ -428,7 +428,7 @@ CONTAINER_WORKSPACE = "/vllm-workspace"
 # step.py read_steps_from_job_dir assigns this as a bare literal, so there is
 # nothing to import. Applies only under a truthy group depends_on, and only for
 # the vllm-project/vllm repo. A drift test reads it out of the live source.
-DEFAULT_WORKING_DIR = f"{CONTAINER_WORKSPACE}/tests"
+DEFAULT_WORKING_DIR = CONTAINER_WORKSPACE
 
 # Keys starting with this always run: they build the images everything else
 # depends on. The AMD ones have no shared prefix, so they are imported below.

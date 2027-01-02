@@ -137,7 +137,7 @@ def _map(vllm_repo, command):
 
 
 def test_uv_run_wrapper_unwraps(vllm_repo):
-    st = _map(vllm_repo, "uv run pytest -v lora/test_llama_tp.py")
+    st = _map(vllm_repo, "uv run pytest -v tests/lora/test_llama_tp.py")
     assert [t.path for t in st.targets] == ["tests/lora/test_llama_tp.py"]
     assert not st.unparsable
 
@@ -150,7 +150,7 @@ def test_uv_non_run_subcommand_not_unwrapped(vllm_repo):
 
 
 def test_sudo_wrapped_pytest(vllm_repo):
-    st = _map(vllm_repo, "sudo -E pytest lora/test_llama_tp.py")
+    st = _map(vllm_repo, "sudo -E pytest tests/lora/test_llama_tp.py")
     assert [t.path for t in st.targets] == ["tests/lora/test_llama_tp.py"]
     assert not st.unparsable
 
@@ -164,7 +164,7 @@ def test_zero_match_glob_is_dangling(vllm_repo):
 
 
 def test_matching_glob_still_targets(vllm_repo):
-    st = _map(vllm_repo, "pytest -v lora/test_llama_*.py")
+    st = _map(vllm_repo, "pytest -v tests/lora/test_llama_*.py")
     assert "tests/lora/test_llama_tp.py" in [t.path for t in st.targets]
     assert not st.dangling
 
@@ -180,8 +180,8 @@ def test_foreign_absolute_path_is_dangling(vllm_repo):
 
 def test_uv_global_flags_before_run_unwrap(vllm_repo):
     for cmd in (
-        "uv -q run pytest lora/test_llama_tp.py",
-        "uv --directory /vllm-workspace run pytest lora/test_llama_tp.py",
+        "uv -q run pytest tests/lora/test_llama_tp.py",
+        "uv --directory /vllm-workspace run pytest tests/lora/test_llama_tp.py",
     ):
         st = _map(vllm_repo, cmd)
         assert [t.path for t in st.targets] == ["tests/lora/test_llama_tp.py"], cmd
@@ -219,7 +219,7 @@ def test_continuation_block_keeps_every_shard_path(vllm_repo):
 def test_top_level_continuation_is_one_command(vllm_repo):
     """An unquoted continuation used to read as a quoted block argument and
     mark the step dangling."""
-    st = _map(vllm_repo, "pytest -v \\\n  lora/test_llama_tp.py")
+    st = _map(vllm_repo, "pytest -v \\\n  tests/lora/test_llama_tp.py")
     assert [t.path for t in st.targets] == ["tests/lora/test_llama_tp.py"]
     assert not st.unparsable and not st.dangling
 
